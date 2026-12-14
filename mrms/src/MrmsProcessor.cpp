@@ -4205,7 +4205,9 @@ void writeSteeringWind(const Options& options,
             std::to_string(wind.nlon) + "x" + std::to_string(wind.nlat));
 }
 
-bool runCycle(const Options& options, sqlite3* db) {
+// `db` is an out-parameter: the connection opened here belongs to the caller,
+// which must close it after every cycle, whether the cycle succeeds or not.
+bool runCycle(const Options& options, sqlite3*& db) {
     if (!ensureDir(options.dataDir)) return false;
     if (!ensureDir(options.dataDir / kStation / "mrms")) return false;
     if (!openIndexDb(options.dataDir, db)) return false;
@@ -4279,6 +4281,17 @@ bool runCycle(const Options& options, sqlite3* db) {
     return ok;
 }
 
+// Owns the index.db connection of one cycle and closes it on scope exit.
+struct IndexDb {
+    sqlite3* handle = nullptr;
+    IndexDb() = default;
+    IndexDb(const IndexDb&) = delete;
+    IndexDb& operator=(const IndexDb&) = delete;
+    ~IndexDb() {
+        if (handle) sqlite3_close(handle);
+    }
+};
+
 }  // namespace
 
 int run(int argc, char** argv) {
@@ -4338,16 +4351,16 @@ int run(int argc, char** argv) {
 
     int result = 0;
     if (options.once) {
-        sqlite3* db = nullptr;
-        result = runCycle(options, db) ? 0 : 1;
-        if (db) sqlite3_close(db);
+        IndexDb db;
+        result = runCycle(options, db.handle) ? 0 : 1;
     } else {
         logInfo("Running continuously with " + std::to_string(options.intervalSeconds) +
                 "s interval (Ctrl+C to stop)");
         while (true) {
-            sqlite3* db = nullptr;
-            if (!runCycle(options, db)) logError("MRMS cycle failed; will retry");
-            if (db) sqlite3_close(db);
+            {
+                IndexDb db;  // closed at the end of every cycle
+                if (!runCycle(options, db.handle)) logError("MRMS cycle failed; will retry");
+            }
             std::this_thread::sleep_for(std::chrono::seconds(options.intervalSeconds));
         }
     }
