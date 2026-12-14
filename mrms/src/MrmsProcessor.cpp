@@ -7,6 +7,7 @@
 // metadata stay identical to the existing pipeline.
 
 #include "sci/mrms/MrmsProcessor.h"
+#include "sci/core/AtomicFile.h"
 #include "sci/core/DataRoot.h"
 #include "sci/core/Env.h"
 #include "sci/l3/RdaReader.h"
@@ -29,6 +30,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -58,13 +60,15 @@ const char* mrmsEnv(const char* legacyName) {
 }
 
 constexpr const char* kStation = "MRMS";
-// Use the national raw composite (max-reflectivity) product. The old
-// MergedReflectivityQC URL is a 3-D mosaic with one CAPPIS level per file, so
-// its valid cells only appear inside individual radar coverage. The composite
-// fills the CONUS mosaic instead of rendering as radar-site circles.
+// Use the national quality-controlled base reflectivity: the mosaic of each
+// radar's lowest tilt, with clutter and non-precipitation echoes removed. It
+// shows what is falling near the ground, like a single-site 0.5 degree scan,
+// rather than the column maximum of the composite. Like the composite it is a
+// 2-D product that fills the CONUS mosaic instead of rendering as radar-site
+// circles (the 3-D MergedReflectivityQC CAPPI levels do the latter).
 constexpr const char* kReflectivityUrl =
-    "https://mrms.ncep.noaa.gov/2D/MergedReflectivityComposite/"
-    "MRMS_MergedReflectivityComposite.latest.grib2.gz";
+    "https://mrms.ncep.noaa.gov/2D/MergedBaseReflectivityQC/"
+    "MRMS_MergedBaseReflectivityQC.latest.grib2.gz";
 constexpr const char* kPrecipFlagUrl =
     "https://mrms.ncep.noaa.gov/2D/PrecipFlag/"
     "MRMS_PrecipFlag.latest.grib2.gz";
@@ -72,7 +76,10 @@ constexpr const char* kPrecipFlagUrl =
 // read through the shared S3 code used by the Level II/III daemons. Keys are
 // CONUS/<product>/<YYYYMMDD>/MRMS_<product>_<YYYYMMDD-HHMMSS>.grib2.gz. The NCEP
 // .latest URLs above are the fallback when S3 is unreachable.
-constexpr const char* kReflectivityS3Product = "MergedReflectivityComposite_00.50";
+constexpr const char* kReflectivityS3Product = "MergedBaseReflectivityQC_00.50";
+// Reflectivity source used before the switch to base reflectivity. Frame
+// directories without a source marker were written from it.
+constexpr const char* kLegacyReflectivityS3Product = "MergedReflectivityComposite_00.50";
 constexpr const char* kPrecipFlagS3Product = "PrecipFlag_00.00";
 
 constexpr int16_t kReflectivityProductCode = 110;  // category: reflectivity
@@ -287,6 +294,9 @@ struct ProductSpec {
     const char* id;
     const char* url;        // NCEP fallback
     const char* s3Product;  // product directory on the MRMS bucket
+    // Source assumed for frames written before the product directory carried
+    // a source marker (kSourceMarkerName).
+    const char* legacyS3Product;
     const char* metadataProduct;
     int16_t productCode;
     float qmin;
@@ -294,12 +304,14 @@ struct ProductSpec {
 };
 
 const ProductSpec kReflectivitySpec = {
-    "reflectivity", kReflectivityUrl, kReflectivityS3Product, "reflectivity",
+    "reflectivity", kReflectivityUrl, kReflectivityS3Product,
+    kLegacyReflectivityS3Product, "reflectivity",
     kReflectivityProductCode, -33.0f, 94.5f
 };
 
 const ProductSpec kPrecipSpec = {
-    "precipitation_type", kPrecipFlagUrl, kPrecipFlagS3Product, "hydrometeor_classification",
+    "precipitation_type", kPrecipFlagUrl, kPrecipFlagS3Product, kPrecipFlagS3Product,
+    "hydrometeor_classification",
     kPrecipProductCode, 0.0f, 255.0f
 };
 
@@ -308,7 +320,8 @@ const ProductSpec kPrecipSpec = {
 // the MRMS pseudo-station product it is not gated by the MRMS precip footprint
 // or by national reflectivity.
 const ProductSpec kPrecipFullSpec = {
-    "precipitation_type_full", kPrecipFlagUrl, kPrecipFlagS3Product, "hydrometeor_classification",
+    "precipitation_type_full", kPrecipFlagUrl, kPrecipFlagS3Product, kPrecipFlagS3Product,
+    "hydrometeor_classification",
     kPrecipProductCode, 0.0f, 255.0f
 };
 
@@ -4015,6 +4028,37 @@ bool usesTypeOnlyPrecipEncoding(const std::vector<uint16_t>& data) {
 
 // Remove only that product's frames when the on-disk geometry or encoding no
 // longer matches, so the UI never mixes old and new values on one timeline.
+bool purgeProductFrames(const fs::path& productDir, sqlite3* db,
+                        const ProductSpec& spec);
+
+// Name of the file in each product directory that records which MRMS bucket
+// product its frames were decoded from.
+constexpr const char* kSourceMarkerName = ".source";
+
+std::string readSourceMarker(const fs::path& productDir, const ProductSpec& spec) {
+    std::ifstream in(productDir / kSourceMarkerName);
+    std::string source;
+    if (in && std::getline(in, source) && !source.empty()) return source;
+    return spec.legacyS3Product;
+}
+
+bool writeSourceMarker(const fs::path& productDir, const ProductSpec& spec) {
+    std::error_code ec;
+    if (fs::exists(productDir / kSourceMarkerName, ec) &&
+        readSourceMarker(productDir, spec) == spec.s3Product) {
+        return true;
+    }
+    fs::create_directories(productDir, ec);
+    const std::string content = std::string(spec.s3Product) + "\n";
+    std::string error;
+    if (!sci::core::atomic_write_file(productDir / kSourceMarkerName, content.data(),
+                                      content.size(), &error)) {
+        logError("Failed to write source marker in " + productDir.string() + ": " + error);
+        return false;
+    }
+    return true;
+}
+
 bool purgeIncompatibleFrames(const Options& options, sqlite3* db,
                              const ProductSpec& spec) {
     sqlite3_stmt* stmt = nullptr;
@@ -4038,7 +4082,18 @@ bool purgeIncompatibleFrames(const Options& options, sqlite3* db,
         if (fn) filename = reinterpret_cast<const char*>(fn);
     }
     sqlite3_finalize(stmt);
-    if (timestamp.empty()) return true;
+    const fs::path productDir = options.dataDir / kStation / "mrms" / spec.id;
+    if (timestamp.empty()) return writeSourceMarker(productDir, spec);
+
+    // Frames from another MRMS source product (e.g. the composite that
+    // reflectivity used to come from) must not share a loop with new ones.
+    if (readSourceMarker(productDir, spec) != spec.s3Product) {
+        logInfo(std::string("MRMS ") + spec.id + " frames come from " +
+                readSourceMarker(productDir, spec) + ", not " + spec.s3Product +
+                "; purging " + spec.id);
+        return purgeProductFrames(productDir, db, spec) &&
+               writeSourceMarker(productDir, spec);
+    }
 
     const fs::path framePath = options.dataDir / kStation / "mrms" / spec.id /
                                timestamp / filename;
@@ -4062,11 +4117,16 @@ bool purgeIncompatibleFrames(const Options& options, sqlite3* db,
                      std::abs(frame.gate_spacing - geometry.gateSpacingKm) < 0.01 &&
                      (!precip || usesTypeOnlyPrecipEncoding(frame.data));
     }
-    if (compatible) return true;
+    if (compatible) return writeSourceMarker(productDir, spec);
 
     logInfo(std::string("MRMS ") + spec.id +
             " frames use an older format/geometry; purging " + spec.id);
-    const fs::path productDir = options.dataDir / kStation / "mrms" / spec.id;
+    return purgeProductFrames(productDir, db, spec) &&
+           writeSourceMarker(productDir, spec);
+}
+
+bool purgeProductFrames(const fs::path& productDir, sqlite3* db,
+                        const ProductSpec& spec) {
     std::error_code ec;
     fs::remove_all(productDir, ec);
     if (ec) {
