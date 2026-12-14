@@ -56,9 +56,11 @@ Level III RDA writer internally.
   volume it matched the RPG's own dealiased velocity on 99.6-99.9% of gates.
   Tilts are named by the median angle of each cut (split cuts and SAILS
   repeats share one tilt).
-- **MRMS reflectivity** is the MRMS *composite* (`MergedReflectivityComposite`,
-  the column maximum over all heights), not a single-tilt scan. It is stored
-  under the product id `reflectivity` for compatibility with clients.
+- **MRMS reflectivity** is the MRMS quality-controlled *base reflectivity*
+  (`MergedBaseReflectivityQC`): the mosaic of each radar's lowest tilt, so it
+  shows what is falling near the ground rather than the column maximum. It is
+  stored under the product id `reflectivity` for compatibility with clients.
+  Frames from an older source product are purged on startup.
 - **Precipitation type** (MRMS pseudo-station and single-site) is a derived
   product, not an NWS one: a consensus of MRMS PrecipFlag, HRRR categorical
   fields and temperature profile, and recent METAR present weather, masked by

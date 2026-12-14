@@ -125,7 +125,7 @@ def generate_pipeline_diagram(output_path="docs/images/pipeline_diagram.png"):
     draw_node(sx[1], y_src, sw, h_src, "NEXRAD LEVEL III",
               "s3://unidata-nexrad-level3\nderived products per radar\nfound by S3 listing\nor SQS push events")
     draw_node(sx[2], y_src, sw, h_src, "MRMS",
-              "s3://noaa-mrms-pds\nCONUS composite reflectivity\n+ PrecipFlag, ~2 min\nNCEP HTTPS fallback")
+              "s3://noaa-mrms-pds\nCONUS base reflectivity\n+ PrecipFlag, ~2 min\nNCEP HTTPS fallback")
     draw_node(sx[3], y_src, sw, h_src, "HRRR + METAR",
               "s3://noaa-hrrr-bdp-pds profiles\n(.idx byte ranges)\nNOMADS surface subset\naviationweather METARs")
 
@@ -153,7 +153,7 @@ def generate_pipeline_diagram(output_path="docs/images/pipeline_diagram.png"):
               "precip type sampled per radar\n"
               "admin API :13481")
     draw_node(dx[2], y_dmn, dw, h_dmn, "STRATOFORM-MRMS",
-              "composite reflectivity, GRIB2\n"
+              "base reflectivity, GRIB2\n"
               "CONUS grid, 0.02° every 120 s\n"
               "precip-type consensus:\n"
               "MRMS + HRRR + METAR votes\n"
