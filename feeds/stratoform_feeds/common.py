@@ -1,9 +1,7 @@
 """Shared helpers: HTTP, time formatting, GeoJSON building, atomic file output."""
 
-import io
 import json
 import logging
-import math
 import os
 import time
 import urllib.error

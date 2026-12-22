@@ -15,7 +15,6 @@ writable, else $XDG_DATA_HOME/stratoform-ingest/feeds. It is marked with a
 """
 
 import argparse
-import json
 import logging
 import os
 import shutil
@@ -184,7 +183,9 @@ class Runner:
                 if not job[4] and now >= job[3]:
                     job[4] = True
                     job[3] = now + job[1]
-                    futures.append(self.pool.submit(self._run, job))
+                    future = self.pool.submit(self._run, job)
+                    if once:
+                        futures.append(future)
             if once:
                 for f in futures:
                     f.result()
