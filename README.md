@@ -64,7 +64,10 @@ Level III RDA writer internally.
 - **Precipitation type** (MRMS pseudo-station and single-site) is a derived
   product, not an NWS one: a consensus of MRMS PrecipFlag, HRRR categorical
   fields and temperature profile, and recent METAR present weather, masked by
-  observed reflectivity. It has been checked in several areas against METAR
+  observed reflectivity. A station's own present weather is taken as ground
+  truth within about 6 km of it, and elsewhere rain and snow are re-checked
+  against HRRR's surface wet-bulb corrected by nearby METAR temperatures and
+  the phase nearby stations report. It has been checked in several areas against METAR
   reports and traffic cameras, but **testing is ongoing**: expect errors near
   rain/snow lines, in sleet and freezing rain, and in complex terrain.
 

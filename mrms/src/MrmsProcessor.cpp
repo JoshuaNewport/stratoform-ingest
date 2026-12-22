@@ -99,6 +99,11 @@ constexpr int16_t kPrecipProductCode = 177;        // category: hydrometeor_clas
 // warm valley stations do not veto mountain snow. HRRR snow also receives one
 // extra vote where nearby real MRMS/HRRR snow supports it. Remaining ties resolve
 // MRMS > HRRR > METAR, and no class is written where no real source votes.
+// A final observation pass then runs on every typed cell: a METAR's own
+// present weather is ground truth within about 6 km at similar terrain height,
+// and elsewhere rain/snow is re-checked against HRRR's surface wet-bulb
+// corrected by the METAR-minus-HRRR residual field and against the rain/snow
+// share nearby stations report (see buildConsensusPrecipTypes).
 // Intensity/color comes from the collocated
 // reflectivity frame, never from the type overlay, and a cell is written only
 // where that displayed reflectivity is visible.
@@ -2218,6 +2223,35 @@ constexpr uint8_t kMetarTempBandWarm = 2;
 constexpr double kMetarElevationSentinel = 9999.0;
 constexpr double kFeetPerMeter = 3.280839895;
 
+// Station present weather overrides every other source within this many
+// native cells (about 6 km) where the cell terrain is within
+// kMetarGroundTruthMaxElevDiffM of the station.
+constexpr int kMetarGroundTruthCells = 6;
+constexpr int kMetarGroundTruthMaxElevDiffM = 200;
+// Observation analysis of the HRRR surface wet-bulb error and of the observed
+// rain/snow phase. Station influence tapers to zero at the radius; the small
+// smoothing length keeps a station's own cell from dominating to infinity.
+constexpr int kObsAnalysisCoarse = 5;
+constexpr double kObsResidualRadiusCells = 75.0;
+constexpr double kObsPhaseRadiusCells = 60.0;
+constexpr double kObsSmoothingCells = 4.0;
+constexpr double kWetBulbLapseRateCPerKm = 5.0;
+constexpr double kObsMaxResidualC = 8.0;
+constexpr double kObsStationTerrainMaxDiffM = 400.0;
+
+// Phase thresholds on the observation-corrected surface wet-bulb. Snow
+// reaches the ground about half the time near Tw 1 C; below 0.5 C it is the
+// clear majority, and with nearby stations reporting snow it holds to 1.5 C.
+// Rain needs Tw >= 2.5 C on its own, or >= 1 C where nearby stations report rain.
+constexpr double kObsSnowTwMaxC = 0.5;
+constexpr double kObsSnowTwSupportedMaxC = 1.5;
+constexpr double kObsRainTwMinC = 2.5;
+constexpr double kObsRainTwSupportedMinC = 1.0;
+constexpr double kObsStrongPhaseShare = 0.67;
+constexpr double kObsSnowWarmNoseMaxC = 1.0;
+// Phase weight of one station about 40 native cells away.
+constexpr double kObsPhaseEvidenceMinWeight = 1.5e-4;
+
 struct MetarTypeGrid {
     std::string timestamp;
     long ni = 0;
@@ -2229,6 +2263,38 @@ struct MetarTypeGrid {
     // station, tapering linearly to zero at the vote radius, so a station tens
     // of kilometres away no longer counts as much as one on the spot.
     std::vector<uint8_t> voteWeight;
+    // Nearest station's observed surface wet-bulb (dry-bulb when no dewpoint),
+    // lapse-adjusted to the cell's real HRRR terrain, inside the fact-check
+    // radius. NaN where no usable station applies.
+    std::vector<float> observedTempC;
+    // Distance in native cells from the station that cast the present-weather
+    // vote in this cell (NaN where no station votes).
+    std::vector<float> voteDistance;
+    // Station present weather taken as ground truth: the reporting station's
+    // class within kMetarGroundTruthCells of it and at a similar terrain
+    // height, else kPrecipTypeEmpty.
+    std::vector<uint8_t> groundTruth;
+
+    // Observation analysis on a coarse grid (kObsAnalysisCoarse native cells
+    // per side). residualC is the distance-weighted METAR-minus-HRRR surface
+    // wet-bulb error, relaxed toward zero away from stations; NaN where no
+    // station is in range. snowFraction is the distance-weighted share of
+    // nearby stations reporting snow among those reporting rain or snow, and
+    // phaseWeight its total weight (0 where no station reports either).
+    long coarseNi = 0;
+    long coarseNj = 0;
+    std::vector<float> residualC;
+    std::vector<float> snowFraction;
+    std::vector<float> phaseWeight;
+
+    size_t coarseIndex(size_t index) const {
+        if (coarseNi <= 0 || ni <= 0) return std::numeric_limits<size_t>::max();
+        const long row = static_cast<long>(index / static_cast<size_t>(ni));
+        const long col = static_cast<long>(index % static_cast<size_t>(ni));
+        return static_cast<size_t>(row / kObsAnalysisCoarse) *
+                   static_cast<size_t>(coarseNi) +
+               static_cast<size_t>(col / kObsAnalysisCoarse);
+    }
 };
 
 // Native snow cells needed in the block collapsed into one output cell before
@@ -2298,23 +2364,45 @@ double csvDouble(const std::string& text) {
     }
 }
 
-// Present weather carries the observed phase; surface temperature/dewpoint
-// resolves liquid reports at or below wet-bulb freezing as freezing rain.
+// Present weather carries the observed phase. The string is read token by
+// token: vicinity (VC..), blowing (BL..) and drifting (DR..) groups describe
+// weather that is not falling at the station, so they cast no vote. Liquid
+// reported with a sub-freezing dry-bulb is freezing rain; ASOS already
+// reports FZRA itself at or below 0 C, so a plain RA above freezing is rain
+// even when the wet-bulb is a little below zero (evaporative cooling does not
+// make drops freeze on contact). UP (unknown precipitation) casts no vote.
 uint16_t metarPrecipType(const std::string& wxString, double tempC, double dewC) {
+    (void)dewC;
     if (wxString.empty()) return kPrecipTypeEmpty;
-    std::string wx;
-    for (unsigned char c : wxString) wx.push_back(static_cast<char>(std::toupper(c)));
-    auto has = [&wx](const char* code) {
-        return wx.find(code) != std::string::npos;
-    };
-    if (has("FZRA") || has("FZDZ")) return kPrecipTypeFreezingRain;
-    if (has("PL") || has("PE")) return kPrecipTypeSleet;
-    if (has("SN") || has("SG") || has("IC")) return kPrecipTypeSnow;
-    if (has("RA") || has("DZ") || has("SH")) {
-        if (std::isfinite(tempC) && std::isfinite(dewC) &&
-            wetBulbC(tempC, dewC) <= 0.0) {
-            return kPrecipTypeFreezingRain;
+    bool freezing = false;
+    bool sleet = false;
+    bool snow = false;
+    bool liquid = false;
+    std::istringstream tokens(wxString);
+    std::string token;
+    while (tokens >> token) {
+        std::string wx;
+        for (unsigned char c : token) wx.push_back(static_cast<char>(std::toupper(c)));
+        while (!wx.empty() && (wx.front() == '-' || wx.front() == '+')) {
+            wx.erase(wx.begin());
         }
+        if (wx.rfind("VC", 0) == 0 || wx.rfind("BL", 0) == 0 ||
+            wx.rfind("DR", 0) == 0) {
+            continue;
+        }
+        auto has = [&wx](const char* code) {
+            return wx.find(code) != std::string::npos;
+        };
+        if (has("FZRA") || has("FZDZ")) freezing = true;
+        if (has("PL") || has("PE")) sleet = true;
+        if (has("SN") || has("SG") || has("IC")) snow = true;
+        if (has("RA") || has("DZ")) liquid = true;
+    }
+    if (freezing) return kPrecipTypeFreezingRain;
+    if (sleet) return kPrecipTypeSleet;
+    if (snow) return kPrecipTypeSnow;
+    if (liquid) {
+        if (std::isfinite(tempC) && tempC < 0.0) return kPrecipTypeFreezingRain;
         return kPrecipTypeRain;
     }
     return kPrecipTypeEmpty;
@@ -2345,10 +2433,13 @@ struct MetarStationVote {
     double elevationRaw = std::numeric_limits<double>::quiet_NaN();
     bool hasFactTemp = false;
     double factTempC = std::numeric_limits<double>::quiet_NaN();
+    double tempC = std::numeric_limits<double>::quiet_NaN();
+    double dewC = std::numeric_limits<double>::quiet_NaN();
 };
 
 bool fetchMetarTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
                      const std::vector<int16_t>* hrrrTerrainM,
+                     const HrrrProfile* hrrrProfile,
                      MetarTypeGrid& out) {
     if (hrrrTerrainM != nullptr &&
         hrrrTerrainM->size() !=
@@ -2360,7 +2451,10 @@ bool fetchMetarTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
     const std::string cacheKey =
         mrmsTimestamp + "|elev" + std::to_string(elevationMatchMaxM) +
         "|fact" + std::to_string(factCheckRadius) +
-        (hrrrTerrainM != nullptr ? "|terrain" : "|no-terrain");
+        (hrrrTerrainM != nullptr ? "|terrain" : "|no-terrain") +
+        (hrrrProfile != nullptr && hrrrProfile->valid()
+             ? "|profile" + hrrrProfile->timestamp
+             : std::string("|no-profile"));
     out.timestamp = mrmsTimestamp;
     out.ni = grid.ni;
     out.nj = grid.nj;
@@ -2373,6 +2467,22 @@ bool fetchMetarTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
         kMetarTempBandUnknown);
     out.voteWeight.assign(
         static_cast<size_t>(grid.ni) * static_cast<size_t>(grid.nj), 0);
+    out.observedTempC.assign(
+        static_cast<size_t>(grid.ni) * static_cast<size_t>(grid.nj),
+        std::numeric_limits<float>::quiet_NaN());
+    out.voteDistance.assign(
+        static_cast<size_t>(grid.ni) * static_cast<size_t>(grid.nj),
+        std::numeric_limits<float>::quiet_NaN());
+    out.groundTruth.assign(
+        static_cast<size_t>(grid.ni) * static_cast<size_t>(grid.nj),
+        kPrecipTypeEmpty);
+    out.coarseNi = (grid.ni + kObsAnalysisCoarse - 1) / kObsAnalysisCoarse;
+    out.coarseNj = (grid.nj + kObsAnalysisCoarse - 1) / kObsAnalysisCoarse;
+    const size_t coarseCount =
+        static_cast<size_t>(out.coarseNi) * static_cast<size_t>(out.coarseNj);
+    out.residualC.assign(coarseCount, std::numeric_limits<float>::quiet_NaN());
+    out.snowFraction.assign(coarseCount, std::numeric_limits<float>::quiet_NaN());
+    out.phaseWeight.assign(coarseCount, 0.0f);
     if (mrmsEnv("MRMS_SKIP_METAR") != nullptr) return false;
 
     std::time_t target = 0;
@@ -2387,7 +2497,11 @@ bool fetchMetarTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
         cached.data.size() == out.data.size() &&
         cached.nearFreezing.size() == out.nearFreezing.size() &&
         cached.temperatureBand.size() == out.temperatureBand.size() &&
-        cached.voteWeight.size() == out.voteWeight.size()) {
+        cached.voteWeight.size() == out.voteWeight.size() &&
+        cached.observedTempC.size() == out.observedTempC.size() &&
+        cached.voteDistance.size() == out.voteDistance.size() &&
+        cached.groundTruth.size() == out.groundTruth.size() &&
+        cached.residualC.size() == out.residualC.size()) {
         out = cached;
         return true;
     }
@@ -2466,7 +2580,7 @@ bool fetchMetarTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
         stations[stationId] = MetarStationVote{
             colF, rowF, ageSeconds, static_cast<uint8_t>(type), nearFreezing,
             temperatureBand, kMissingElevation, elevationRaw, haveTemp,
-            factCheckTempC};
+            factCheckTempC, tempC, dewC};
     }
 
     // Resolve the cache's mixed elevation units against real HRRR orography at
@@ -2521,6 +2635,122 @@ bool fetchMetarTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
             static_cast<long>(kMissingElevation) + 1, 32767L));
     }
 
+    // Observation analysis. HRRR's 2 m field is a forecast and misses
+    // evaporative cooling at precipitation onset: at Pikeville KY it was
+    // several degrees warm while the station fell to 0 C in snow. Each station
+    // with a temperature yields a METAR-minus-HRRR wet-bulb residual (HRRR
+    // brought to the station's height); the residuals are spread with a
+    // tapered inverse-distance weight and relaxed toward zero, so HRRR's own
+    // terrain-following gradients are kept and only its bias is corrected.
+    // Rain/snow reports are spread the same way as an observed phase share.
+    uint32_t residualStations = 0;
+    uint32_t phaseStations = 0;
+    double residualSum = 0.0;
+    {
+        const bool profileOk = hrrrProfile != nullptr && hrrrProfile->valid() &&
+                               hrrrProfile->t2mC.size() == out.data.size() &&
+                               hrrrProfile->t2mDewC.size() == out.data.size();
+        std::vector<double> residualW(coarseCount, 0.0);
+        std::vector<double> residualWR(coarseCount, 0.0);
+        std::vector<double> phaseW(coarseCount, 0.0);
+        std::vector<double> phaseWS(coarseCount, 0.0);
+        auto spread = [&](double colF, double rowF, double radius,
+                          std::vector<double>& sumW, std::vector<double>& sumWV,
+                          double value) {
+            const double half = 0.5 * (kObsAnalysisCoarse - 1);
+            const long minC = std::max(0L, static_cast<long>(std::floor(
+                (colF - radius) / kObsAnalysisCoarse)));
+            const long maxC = std::min(out.coarseNi - 1, static_cast<long>(std::ceil(
+                (colF + radius) / kObsAnalysisCoarse)));
+            const long minR = std::max(0L, static_cast<long>(std::floor(
+                (rowF - radius) / kObsAnalysisCoarse)));
+            const long maxR = std::min(out.coarseNj - 1, static_cast<long>(std::ceil(
+                (rowF + radius) / kObsAnalysisCoarse)));
+            for (long r = minR; r <= maxR; ++r) {
+                for (long c = minC; c <= maxC; ++c) {
+                    const double d = std::hypot(
+                        c * kObsAnalysisCoarse + half - colF,
+                        r * kObsAnalysisCoarse + half - rowF);
+                    if (d >= radius) continue;
+                    const double taper = 1.0 - (d * d) / (radius * radius);
+                    const double w = taper * taper /
+                                     (d * d + kObsSmoothingCells * kObsSmoothingCells);
+                    const size_t ci = static_cast<size_t>(r) *
+                                          static_cast<size_t>(out.coarseNi) +
+                                      static_cast<size_t>(c);
+                    sumW[ci] += w;
+                    sumWV[ci] += w * value;
+                }
+            }
+        };
+        for (const auto& entry : stations) {
+            const MetarStationVote& station = entry.second;
+            if (station.type == kPrecipTypeSnow) {
+                spread(station.colF, station.rowF, kObsPhaseRadiusCells, phaseW,
+                       phaseWS, 1.0);
+                ++phaseStations;
+            } else if (station.type == kPrecipTypeRain ||
+                       station.type == kPrecipTypeFreezingRain) {
+                spread(station.colF, station.rowF, kObsPhaseRadiusCells, phaseW,
+                       phaseWS, 0.0);
+                ++phaseStations;
+            }
+            if (!profileOk || !std::isfinite(station.tempC)) continue;
+            const long sc = std::lround(station.colF);
+            const long sr = std::lround(station.rowF);
+            if (sc < 0 || sr < 0 || sc >= grid.ni || sr >= grid.nj) continue;
+            const size_t si = static_cast<size_t>(sr) * static_cast<size_t>(grid.ni) +
+                              static_cast<size_t>(sc);
+            const double modelT = profileTempC(hrrrProfile->t2mC, si);
+            const double modelD = profileTempC(hrrrProfile->t2mDewC, si);
+            if (!std::isfinite(modelT)) continue;
+            double observed = station.tempC;
+            double model = modelT;
+            double lapse = kMetarLapseRateCPerKm;
+            if (std::isfinite(station.dewC) && std::isfinite(modelD)) {
+                observed = wetBulbC(station.tempC, station.dewC);
+                model = wetBulbC(modelT, modelD);
+                lapse = kWetBulbLapseRateCPerKm;
+            }
+            if (station.elevationM != kMissingElevation && hrrrTerrainM != nullptr &&
+                (*hrrrTerrainM)[si] != kMissingTerrain) {
+                const double dz = static_cast<double>(station.elevationM) -
+                                  static_cast<double>((*hrrrTerrainM)[si]);
+                // A station far off the model terrain is not represented by
+                // the model cell at all; its residual would be terrain error.
+                if (std::abs(dz) > kObsStationTerrainMaxDiffM) continue;
+                model -= lapse * dz / 1000.0;
+            }
+            const double residual =
+                std::clamp(observed - model, -kObsMaxResidualC, kObsMaxResidualC);
+            spread(station.colF, station.rowF, kObsResidualRadiusCells, residualW,
+                   residualWR, residual);
+            ++residualStations;
+            residualSum += residual;
+        }
+        // Background weight equal to a station at 3/4 of the radius: a lone
+        // distant station nudges HRRR instead of replacing it.
+        const double far = 0.75 * kObsResidualRadiusCells;
+        const double farTaper = 1.0 - 0.75 * 0.75;
+        const double background = farTaper * farTaper /
+                                  (far * far + kObsSmoothingCells * kObsSmoothingCells);
+        for (size_t ci = 0; ci < coarseCount; ++ci) {
+            if (residualW[ci] > 0.0) {
+                out.residualC[ci] = static_cast<float>(
+                    residualWR[ci] / (residualW[ci] + background));
+            }
+            if (phaseW[ci] > 0.0) {
+                out.snowFraction[ci] = static_cast<float>(phaseWS[ci] / phaseW[ci]);
+                out.phaseWeight[ci] = static_cast<float>(phaseW[ci]);
+            }
+        }
+    }
+    logInfo("METAR observation analysis: residual-stations=" +
+            std::to_string(residualStations) +
+            " mean-tw-residual-c=" +
+            std::to_string(residualStations > 0 ? residualSum / residualStations : 0.0) +
+            " phase-stations=" + std::to_string(phaseStations));
+
     const size_t count = out.data.size();
     const double radius = static_cast<double>(kMetarMaxGridCells);
 
@@ -2555,6 +2785,21 @@ bool fetchMetarTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
                 bestDistance[index] = distance;
                 bestAge[index] = station.ageSeconds;
                 out.data[index] = station.type;
+                out.voteDistance[index] = static_cast<float>(distance);
+                bool groundTruth =
+                    station.type != kPrecipTypeEmpty &&
+                    distance <= static_cast<double>(kMetarGroundTruthCells);
+                if (groundTruth && station.elevationM != kMissingElevation &&
+                    hrrrTerrainM != nullptr &&
+                    (*hrrrTerrainM)[index] != kMissingTerrain) {
+                    groundTruth =
+                        std::abs(static_cast<int>((*hrrrTerrainM)[index]) -
+                                 static_cast<int>(station.elevationM)) <=
+                        kMetarGroundTruthMaxElevDiffM;
+                }
+                out.groundTruth[index] =
+                    groundTruth ? station.type
+                                : static_cast<uint8_t>(kPrecipTypeEmpty);
                 const double fade =
                     distance <= kMetarFullWeightCells
                         ? 1.0
@@ -2639,6 +2884,10 @@ bool fetchMetarTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
                         !hardSuppressed &&
                         effectiveTempC <= kMetarNearFreezingWetBulbMaxC;
                     out.nearFreezing[index] = effectiveNearFreezing ? 1 : 0;
+                    out.observedTempC[index] =
+                        hardSuppressed
+                            ? std::numeric_limits<float>::quiet_NaN()
+                            : static_cast<float>(effectiveTempC);
                     out.temperatureBand[index] =
                         hardSuppressed
                             ? kMetarTempBandUnknown
@@ -2961,7 +3210,8 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
          metar->data.size() != precip.values.size() ||
          metar->nearFreezing.size() != precip.values.size() ||
          metar->temperatureBand.size() != precip.values.size() ||
-         metar->voteWeight.size() != precip.values.size())) {
+         metar->voteWeight.size() != precip.values.size() ||
+         metar->groundTruth.size() != precip.values.size())) {
         logError("METAR consensus grid does not match MRMS PrecipFlag grid; "
                  "omitting METAR votes and fact-checks");
         metar = nullptr;
@@ -3217,6 +3467,7 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
     uint32_t metarFrozenRejects = 0;
     uint32_t metarRainRejects = 0;
     uint32_t tiedCells = 0;
+    std::array<uint32_t, 4> observationChanges{};
     std::array<uint32_t, 6> resultByType{};
     std::array<uint32_t, 6> fullResultByType{};
 
@@ -3232,6 +3483,36 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
         const double raw = rawForHrrrType(type);
         if (raw > 0.0) precip.values[index] = raw;
     };
+
+    // Optional per-point diagnostics: SC_MRMS_DEBUG_POINTS="label:lat,lon;..."
+    // logs every source's input and the resolved class at those native cells,
+    // so a reported miss (a METAR saying snow under a rain pixel) can be traced.
+    // SC_MRMS_SKIP_OBS_PASS turns the observation pass off for A/B checks.
+    const bool observationPass = mrmsEnv("MRMS_SKIP_OBS_PASS") == nullptr;
+    std::map<size_t, std::string> debugPoints;
+    if (const char* spec = mrmsEnv("MRMS_DEBUG_POINTS")) {
+        std::istringstream points(spec);
+        std::string item;
+        while (std::getline(points, item, ';')) {
+            std::string label = item;
+            const size_t colon = item.find(':');
+            if (colon != std::string::npos) {
+                label = item.substr(0, colon);
+                item = item.substr(colon + 1);
+            }
+            double lat = 0.0;
+            double lon = 0.0;
+            if (std::sscanf(item.c_str(), "%lf,%lf", &lat, &lon) != 2) continue;
+            double colF = 0.0;
+            double rowF = 0.0;
+            if (!gridLocationForLatLon(precip.grid, lat, lon, colF, rowF)) continue;
+            const long col = std::lround(colF);
+            const long row = std::lround(rowF);
+            if (col < 0 || row < 0 || col >= ni || row >= nj) continue;
+            debugPoints[static_cast<size_t>(row) * static_cast<size_t>(ni) +
+                        static_cast<size_t>(col)] = label;
+        }
+    }
 
     for (size_t i = 0; i < count; ++i) {
         std::array<float, 6> votes{};
@@ -3396,6 +3677,114 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
             }
         }
 
+        // Observation pass, after every model/radar source has voted.
+        // 1. A station's own present weather is ground truth around it.
+        // 2. Elsewhere rain/snow is re-checked against the observation-
+        //    corrected surface wet-bulb and the phase nearby stations report.
+        //    Without an HRRR column, a melting layer aloft cannot be ruled
+        //    out, so rain becomes snow only where stations report snow.
+        uint8_t observationRule = 0;
+        if (metar != nullptr && observationPass) {
+            const uint8_t truth = metar->groundTruth[i];
+            if (truth != kPrecipTypeEmpty) {
+                if (truth != winner) observationRule = 1;
+                winner = truth;
+            } else if (winner == kPrecipTypeRain || winner == kPrecipTypeSnow) {
+                const size_t ci = metar->coarseIndex(i);
+                const bool haveCoarse = ci < metar->residualC.size();
+                const double residual =
+                    haveCoarse ? metar->residualC[ci]
+                               : std::numeric_limits<double>::quiet_NaN();
+                const double fraction =
+                    haveCoarse ? metar->snowFraction[ci]
+                               : std::numeric_limits<double>::quiet_NaN();
+                const bool phaseEvidence =
+                    haveCoarse && std::isfinite(fraction) &&
+                    metar->phaseWeight[ci] >= kObsPhaseEvidenceMinWeight;
+                double tw = std::numeric_limits<double>::quiet_NaN();
+                double warmNose = std::numeric_limits<double>::quiet_NaN();
+                if (profileUsable && i < profile->t2mC.size() &&
+                    std::isfinite(residual)) {
+                    const double t2 = profileTempC(profile->t2mC, i);
+                    const double d2 = profileTempC(profile->t2mDewC, i);
+                    if (std::isfinite(t2) && std::isfinite(d2)) {
+                        tw = wetBulbC(t2, d2) + residual;
+                    }
+                    warmNose = profileWarmNoseC(*profile, i);
+                } else if (i < metar->observedTempC.size()) {
+                    tw = metar->observedTempC[i];
+                }
+                const bool noMeltingAloft =
+                    profileUsable ? !std::isnan(warmNose) &&
+                                        warmNose <= kObsSnowWarmNoseMaxC
+                                  : phaseEvidence && fraction >= 0.5;
+                if (std::isfinite(tw)) {
+                    if (winner == kPrecipTypeRain && noMeltingAloft &&
+                        ((tw <= kObsSnowTwMaxC &&
+                          (!phaseEvidence || fraction >= 0.5)) ||
+                         (tw <= kObsSnowTwSupportedMaxC && phaseEvidence &&
+                          fraction >= kObsStrongPhaseShare))) {
+                        winner = kPrecipTypeSnow;
+                        observationRule = 2;
+                    } else if (winner == kPrecipTypeSnow &&
+                               ((tw >= kObsRainTwMinC &&
+                                 (!phaseEvidence || fraction < 0.5)) ||
+                                (tw >= kObsRainTwSupportedMinC && phaseEvidence &&
+                                 fraction <= 1.0 - kObsStrongPhaseShare))) {
+                        winner = kPrecipTypeRain;
+                        observationRule = 3;
+                    }
+                }
+            }
+            if (observationRule != 0 && nationalCell) {
+                ++observationChanges[observationRule];
+            }
+        }
+
+        if (!debugPoints.empty()) {
+            const auto debugIt = debugPoints.find(i);
+            if (debugIt != debugPoints.end()) {
+                auto fmt = [](double v) {
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "%.2f", v);
+                    return std::string(buf);
+                };
+                const bool haveProfile = profileUsable && i < profile->t2mC.size();
+                const double t2 = haveProfile ? profileTempC(profile->t2mC, i)
+                                              : std::numeric_limits<double>::quiet_NaN();
+                const double d2 = haveProfile ? profileTempC(profile->t2mDewC, i)
+                                              : std::numeric_limits<double>::quiet_NaN();
+                logInfo("Precip debug " + debugIt->second +
+                        " mrms-raw=" + fmt(precip.values[i]) +
+                        " mrms=" + std::to_string(mrmsType) +
+                        " hrrr-direct=" + std::to_string(hrrr != nullptr ? hrrr->data[i] : 0) +
+                        " hrrr-coverage=" + std::to_string(hrrrCoverageType) +
+                        " hrrr-t2m=" + fmt(t2) + " hrrr-td2m=" + fmt(d2) +
+                        " hrrr-tw=" + fmt(wetBulbC(t2, d2)) +
+                        " warm-nose=" + fmt(haveProfile ? profileWarmNoseC(*profile, i)
+                                                        : std::numeric_limits<double>::quiet_NaN()) +
+                        " metar=" + std::to_string(metarType) +
+                        " metar-band=" + std::to_string(metarBand) +
+                        " metar-weight=" + fmt(metarWeight) +
+                        " metar-tw=" + fmt(metar != nullptr && i < metar->observedTempC.size()
+                                               ? metar->observedTempC[i]
+                                               : std::numeric_limits<double>::quiet_NaN()) +
+                        " factcheck-rejected=" + std::to_string(factCheckRejected) +
+                        " profile-rejected=" + std::to_string(profileGateRejected) +
+                        " hrrr-authoritative=" + std::to_string(authoritativeHrrrVote) +
+                        " obs-rule=" + std::to_string(observationRule) +
+                        " obs-residual=" + fmt(metar != nullptr && metar->coarseIndex(i) < metar->residualC.size()
+                                                   ? metar->residualC[metar->coarseIndex(i)]
+                                                   : std::numeric_limits<double>::quiet_NaN()) +
+                        " obs-snow-share=" + fmt(metar != nullptr && metar->coarseIndex(i) < metar->snowFraction.size()
+                                                     ? metar->snowFraction[metar->coarseIndex(i)]
+                                                     : std::numeric_limits<double>::quiet_NaN()) +
+                        " ground-truth=" + std::to_string(metar != nullptr ? metar->groundTruth[i] : 0) +
+                        " votes r/s/ip/zr=" + fmt(votes[2]) + "/" + fmt(votes[3]) + "/" +
+                        fmt(votes[4]) + "/" + fmt(votes[5]) +
+                        " winner=" + std::to_string(winner));
+            }
+        }
         if (fullResolvedOut != nullptr) (*fullResolvedOut)[i] = winner;
         ++fullTypedCells;
         fullResultByType[winner]++;
@@ -3453,6 +3842,10 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
             " support-radius=" + std::to_string(snowSupportRadius) +
             " support-min-cells=" + std::to_string(snowSupportMinCells) +
             " source-ties=" + std::to_string(tiedCells) +
+            " obs-ground-truth/cold-snow/warm-rain=" +
+            std::to_string(observationChanges[1]) + "/" +
+            std::to_string(observationChanges[2]) + "/" +
+            std::to_string(observationChanges[3]) +
             " rain/snow/sleet/fr=" +
             std::to_string(resultByType[kPrecipTypeRain]) + "/" +
             std::to_string(resultByType[kPrecipTypeSnow]) + "/" +
@@ -4403,6 +4796,7 @@ bool runCycle(const Options& options, sqlite3*& db) {
     const bool metarReady =
         fetchMetarTypes(reflectivityData.grid, reflectivityData.timestamp,
                         hrrrReady ? &hrrrTypes.terrainM : nullptr,
+                        hrrrReady ? &hrrrProfile : nullptr,
                         metarTypes);
     const bool fullConsensusReady = buildConsensusPrecipTypes(
         precipData, hrrrReady ? &hrrrTypes : nullptr,
