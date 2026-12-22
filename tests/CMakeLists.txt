@@ -64,3 +64,8 @@ if(SCI_BUILD_L2)
     # Fuzz tests
     sci_add_test(l2_fuzz_corrupt_data l2/fuzz/test_fuzz_corrupt_data.cpp LIBS ${L2_LIBS} ARGS ${L2_DATA}/KTLX20260209_162244_V06)
 endif()
+
+# ----------------------------------------------------------- Level III ----
+if(SCI_BUILD_L3)
+    sci_add_test(l3_unit_retention l3/test_retention.cpp LIBS sci_core sci_l3 ${SCI_SQLITE3_TARGET})
+endif()

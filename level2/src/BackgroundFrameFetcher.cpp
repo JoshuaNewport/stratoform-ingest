@@ -391,16 +391,20 @@ void BackgroundFrameFetcher::cleanup_loop() {
     while (!should_stop_.load()) {
         bool enabled = true;
         int interval = 300;
+        int max_frames = 30;
+        int max_age = sci::core::kDefaultMaxFrameAgeHours;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             enabled = config_.auto_cleanup_enabled;
             interval = config_.cleanup_interval_seconds;
+            max_frames = std::min(config_.max_frames_per_station, sci::core::kClientFrameLimit);
+            max_age = config_.max_frame_age_hours;
         }
 
         try {
             if (enabled && storage_) {
                 this->log_info("Running periodic cleanup...");
-                storage_->cleanup_old_frames();
+                storage_->cleanup_old_frames(max_frames, max_age);
             }
         } catch (...) {}
 
@@ -667,6 +671,7 @@ json BackgroundFrameFetcher::get_statistics() const {
             {"last_fetch_timestamp", last_fetch_timestamp_.load()},
             {"monitored_stations", config_.monitored_stations},
             {"max_frames_per_station", config_.max_frames_per_station},
+            {"max_frame_age_hours", config_.max_frame_age_hours},
             {"catchup_enabled", config_.catchup_enabled},
             {"scan_interval", config_.scan_interval_seconds}
         };
@@ -754,6 +759,7 @@ void BackgroundFrameFetcher::load_config_from_disk() {
         if (data.contains("monitored_stations")) config_.monitored_stations = data["monitored_stations"].get<std::set<std::string>>();
         if (data.contains("scan_interval_seconds")) config_.scan_interval_seconds = data["scan_interval_seconds"];
         if (data.contains("max_frames_per_station")) config_.max_frames_per_station = data["max_frames_per_station"];
+        if (data.contains("max_frame_age_hours")) config_.max_frame_age_hours = data["max_frame_age_hours"];
         if (data.contains("catchup_enabled")) config_.catchup_enabled = data["catchup_enabled"];
         if (data.contains("fetcher_thread_pool_size")) config_.fetcher_thread_pool_size = data["fetcher_thread_pool_size"];
         if (data.contains("discovery_parallelism")) config_.discovery_parallelism = data["discovery_parallelism"];
@@ -775,6 +781,7 @@ void BackgroundFrameFetcher::save_config_to_disk() const {
         data["monitored_stations"] = config_.monitored_stations;
         data["scan_interval_seconds"] = config_.scan_interval_seconds;
         data["max_frames_per_station"] = config_.max_frames_per_station;
+        data["max_frame_age_hours"] = config_.max_frame_age_hours;
         data["catchup_enabled"] = config_.catchup_enabled;
         data["fetcher_thread_pool_size"] = config_.fetcher_thread_pool_size;
         data["discovery_parallelism"] = config_.discovery_parallelism;

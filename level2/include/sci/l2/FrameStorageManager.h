@@ -202,7 +202,10 @@ public:
     ) const;
     
     // Cleanup operations
-    void cleanup_old_frames(int max_frames_per_station = 30);
+    // Keeps the newest max_frames_per_station timestamps of each
+    // station/product and none older than max_age_hours (0 = no age limit),
+    // on disk and in the index.
+    void cleanup_old_frames(int max_frames_per_station = 30, int max_age_hours = 0);
     
     // Path utilities
     std::string get_frame_path(

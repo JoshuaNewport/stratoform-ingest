@@ -1,6 +1,7 @@
 {
   "active_window_seconds": 1800,
-  "max_frames_per_station": 100,
+  "max_frames_per_station": 90,
+  "max_frame_age_hours": 24,
   "max_poll_interval_seconds": 90,
   "monitored_stations": [
     "KCRP",

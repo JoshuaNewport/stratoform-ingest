@@ -45,6 +45,8 @@ public:
      * @brief Purge old records for a station
      */
     bool purge_old_records(const std::string& table, const std::string& station, int keep_count);
+    // Every row of one frame (all files of station/product/timestamp).
+    bool delete_frame(const std::string& table, const std::string& station, const std::string& product_name, const std::string& timestamp);
 
     /**
      * @brief Delete a specific record

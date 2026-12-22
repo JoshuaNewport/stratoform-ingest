@@ -130,10 +130,33 @@ nlohmann::json SQLiteDatabase::query(const std::string& sql) {
 }
 
 bool SQLiteDatabase::purge_old_records(const std::string& table, const std::string& station, int keep_count) {
-    std::string sql = "DELETE FROM " + table + " WHERE rowid NOT IN ("
-                      "SELECT rowid FROM " + table + " WHERE station = '" + station + "' "
-                      "ORDER BY timestamp DESC LIMIT " + std::to_string(keep_count) + ");";
-    return execute(sql);
+    // Only this station's rows: the newest keep_count timestamps of each
+    // product stay. (The old form deleted every other station's rows.)
+    std::lock_guard<std::mutex> lock(db_mutex_);
+    const std::string sql =
+        "DELETE FROM " + table + " AS f WHERE f.station = ?1 AND f.timestamp NOT IN ("
+        "SELECT DISTINCT g.timestamp FROM " + table + " AS g WHERE g.station = ?1 "
+        "AND g.product_name = f.product_name ORDER BY g.timestamp DESC LIMIT ?2);";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, station.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 2, keep_count);
+    const int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
+}
+
+bool SQLiteDatabase::delete_frame(const std::string& table, const std::string& station, const std::string& product_name, const std::string& timestamp) {
+    std::lock_guard<std::mutex> lock(db_mutex_);
+    const std::string sql = "DELETE FROM " + table + " WHERE station = ? AND product_name = ? AND timestamp = ?;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, station.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, product_name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, timestamp.c_str(), -1, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
 }
 
 bool SQLiteDatabase::delete_record(const std::string& table, const std::string& station, const std::string& product_name, const std::string& timestamp, const std::string& filename) {

@@ -74,7 +74,9 @@ public:
     void shutdown_async_storage();
 
     // Non-blocking: queues a cleanup run on the storage manager's own thread.
-    void request_cleanup(int max_frames_per_station);
+    // Keeps the newest max_frames_per_station frames of each station/product
+    // and nothing older than max_age_hours (0 = no age limit).
+    void request_cleanup(int max_frames_per_station, int max_age_hours);
 
     bool save_frame_bitmask(
         const std::string& station,
@@ -139,7 +141,7 @@ public:
         const std::string& timestamp
     ) const;
     
-    void cleanup_old_frames(int max_frames_per_station = 30);
+    void cleanup_old_frames(int max_frames_per_station = 30, int max_age_hours = 0);
     
     std::string get_base_path() const;
     void set_base_path(const std::string& path);
@@ -175,6 +177,7 @@ private:
     mutable std::mutex cleanup_mutex_;
     std::condition_variable cleanup_cv_;
     int cleanup_requested_ = 0;
+    int cleanup_max_age_hours_ = 0;
     
     const size_t MAX_WRITE_QUEUE_SIZE = 500;
     

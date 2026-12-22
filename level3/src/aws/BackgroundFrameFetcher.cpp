@@ -1,4 +1,5 @@
 #include "sci/l3/BackgroundFrameFetcher.h"
+#include "sci/core/Retention.h"
 #include "sci/core/Env.h"
 #include "sci/l3/LevelIII_Parser.h"
 #include "sci/l3/FrameStorageManager.h"
@@ -691,12 +692,16 @@ void BackgroundFrameFetcher::discovery_loop() {
             // directory walk runs on the storage manager's own thread so it
             // never stalls discovery.
             if (++cleanup_counter_ >= CLEANUP_INTERVAL) {
-                int max_frames = 100;
+                int max_frames = sci::core::kClientFrameLimit;
+                int max_age = sci::core::kDefaultMaxFrameAgeHours;
                 {
                     std::lock_guard<std::mutex> lock(config_mutex_);
                     max_frames = config_.max_frames_per_station;
+                    max_age = config_.max_frame_age_hours;
                 }
-                storage_->request_cleanup(max_frames);
+                // The client never reads more than kClientFrameLimit frames.
+                max_frames = std::min(max_frames, sci::core::kClientFrameLimit);
+                storage_->request_cleanup(max_frames, max_age);
                 cleanup_counter_ = 0;
             }
         }
@@ -1606,6 +1611,7 @@ void BackgroundFrameFetcher::save_config() const {
         config_json["monitored_stations"] = stations_array;
         config_json["scan_interval_seconds"] = config_.scan_interval_seconds;
         config_json["max_frames_per_station"] = config_.max_frames_per_station;
+        config_json["max_frame_age_hours"] = config_.max_frame_age_hours;
         config_json["thread_pool_size"] = config_.thread_pool_size;
         config_json["storage_bits"] = config_.storage_bits;
         config_json["max_poll_interval_seconds"] = config_.max_poll_interval_seconds;
@@ -1661,6 +1667,9 @@ void BackgroundFrameFetcher::load_config() {
         
         if (config_json.contains("max_frames_per_station")) {
             config_.max_frames_per_station = config_json["max_frames_per_station"];
+        }
+        if (config_json.contains("max_frame_age_hours")) {
+            config_.max_frame_age_hours = config_json["max_frame_age_hours"];
         }
         
         if (config_json.contains("thread_pool_size")) {

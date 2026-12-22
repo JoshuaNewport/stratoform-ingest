@@ -3,6 +3,7 @@
  */
 
 #include "sci/l2/FrameStorageManager.h"
+#include "sci/core/Retention.h"
 #include "sci/core/AtomicFile.h"
 #include "sci/core/DataRoot.h"
 #include "sci/core/ZlibUtils.h"
@@ -454,14 +455,18 @@ bool FrameStorageManager::has_timestamp_product(const std::string& station, cons
     return !results.empty();
 }
 
-void FrameStorageManager::cleanup_old_frames(int max_frames_per_station) {
-    if (!fs::exists(base_path_)) return;
-    
+void FrameStorageManager::cleanup_old_frames(int max_frames_per_station, int max_age_hours) {
+    if (!fs::exists(base_path_) || max_frames_per_station <= 0) return;
+    const std::string cutoff = sci::core::age_cutoff_stamp(max_age_hours);
+    size_t removed_total = 0;
+    size_t removed_bytes = 0;
+
     for (const auto& station_entry : fs::directory_iterator(base_path_)) {
         if (!station_entry.is_directory()) continue;
         // Never walk into another daemon's data directory.
         if (sci::core::is_data_root(station_entry.path())) continue;
-        
+        const std::string station = station_entry.path().filename().string();
+
         std::unordered_map<std::string, std::vector<std::string>> products;
         for (const auto& prod_entry : fs::directory_iterator(station_entry)) {
             if (!prod_entry.is_directory()) continue;
@@ -469,60 +474,59 @@ void FrameStorageManager::cleanup_old_frames(int max_frames_per_station) {
                 if (ts_entry.is_directory()) products[prod_entry.path().filename().string()].push_back(ts_entry.path().filename().string());
             }
         }
-        
+
         for (auto& [prod, timestamps] : products) {
-            std::sort(timestamps.rbegin(), timestamps.rend());
-            if (timestamps.size() > static_cast<size_t>(max_frames_per_station)) {
-                for (size_t i = max_frames_per_station; i < timestamps.size(); ++i) {
-                    std::string prod_dir = station_entry.path().string() + "/" + prod + "/" + timestamps[i];
-                    if (fs::exists(prod_dir)) {
-                        size_t removed_usage = 0;
-                        int removed_count = 0;
-                        for (const auto& entry : fs::recursive_directory_iterator(prod_dir)) {
-                            if (entry.is_regular_file()) {
-                                removed_usage += entry.file_size();
-                                if (entry.path().extension() == ".RDA") {
-                                    removed_count++;
-                                }
-                            }
-                        }
-                        fs::remove_all(prod_dir);
-                        {
-                            std::lock_guard<std::mutex> lock(stats_mutex_);
-                            total_disk_usage_ -= removed_usage;
-                            total_frame_count_ -= removed_count;
-                        }
-                        
-                        // Cleanup empty parent product directory
-                        fs::path prod_dir = fs::path(prod_dir).parent_path();
-                        if (fs::is_empty(prod_dir)) {
-                            fs::remove(prod_dir);
-                        }
+            std::sort(timestamps.rbegin(), timestamps.rend());  // newest first
+            for (size_t i = 0; i < timestamps.size(); ++i) {
+                const std::string& ts = timestamps[i];
+                const bool tooMany = i >= static_cast<size_t>(max_frames_per_station);
+                const bool tooOld = !cutoff.empty() && sci::core::is_frame_stamp(ts) && ts < cutoff;
+                if (!tooMany && !tooOld) continue;
+                const fs::path ts_dir = station_entry.path() / prod / ts;
+                size_t removed_usage = 0;
+                int removed_count = 0;
+                std::error_code ec;
+                for (const auto& entry : fs::recursive_directory_iterator(ts_dir, ec)) {
+                    std::error_code ec2;
+                    if (entry.is_regular_file(ec2)) {
+                        removed_usage += entry.file_size(ec2);
+                        if (entry.path().extension() == ".RDA") removed_count++;
                     }
                 }
+                fs::remove_all(ts_dir, ec);
+                db_->delete_frame("levelii_frames", station, prod, ts);
+                {
+                    std::lock_guard<std::mutex> lock(stats_mutex_);
+                    total_disk_usage_ -= removed_usage;
+                    total_frame_count_ -= removed_count;
+                }
+                ++removed_total;
+                removed_bytes += removed_usage;
             }
-            db_->purge_old_records("levelii_frames", station_entry.path().filename().string(), max_frames_per_station);
+            std::error_code ec;
+            const fs::path prod_dir = station_entry.path() / prod;
+            if (fs::is_empty(prod_dir, ec)) fs::remove(prod_dir, ec);
         }
-        
-        // Cleanup empty station directory (no timestamp directories left)
-        bool has_timestamp_dirs = false;
+
+        // Remove the station directory once no frames are left in it.
+        bool has_dirs = false;
         for (const auto& entry : fs::directory_iterator(station_entry)) {
             if (entry.is_directory()) {
-                has_timestamp_dirs = true;
+                has_dirs = true;
                 break;
             }
         }
-        
-        if (!has_timestamp_dirs) {
+        if (!has_dirs) {
+            std::error_code ec;
             for (const auto& entry : fs::directory_iterator(station_entry)) {
-                if (entry.is_regular_file()) {
-                    fs::remove(entry.path());
-                }
+                if (entry.is_regular_file()) fs::remove(entry.path(), ec);
             }
-            if (fs::is_empty(station_entry)) {
-                fs::remove(station_entry);
-            }
+            if (fs::is_empty(station_entry, ec)) fs::remove(station_entry, ec);
         }
+    }
+    if (removed_total > 0) {
+        log_info("Cleanup: removed " + std::to_string(removed_total) + " frames (" +
+                 std::to_string(removed_bytes / (1024 * 1024)) + " MB)");
     }
 }
 

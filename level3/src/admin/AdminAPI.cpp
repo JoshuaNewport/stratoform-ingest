@@ -186,6 +186,7 @@ json AdminAPI::handle_get_config() {
         {"version", SC_L3_VERSION},
         {"scan_interval_seconds", config.scan_interval_seconds},
         {"max_frames_per_station", config.max_frames_per_station},
+        {"max_frame_age_hours", config.max_frame_age_hours},
         {"thread_pool_size", config.thread_pool_size},
         {"max_concurrent_discoveries", config.max_concurrent_discoveries},
         {"discovery_catchup_limit", config.discovery_catchup_limit},
@@ -209,6 +210,7 @@ json AdminAPI::handle_post_config(const std::string& body) {
         
         if (data.contains("scan_interval_seconds")) config.scan_interval_seconds = data["scan_interval_seconds"];
         if (data.contains("max_frames_per_station")) config.max_frames_per_station = data["max_frames_per_station"];
+        if (data.contains("max_frame_age_hours")) config.max_frame_age_hours = data["max_frame_age_hours"];
         if (data.contains("thread_pool_size")) config.thread_pool_size = data["thread_pool_size"];
         if (data.contains("max_concurrent_discoveries")) config.max_concurrent_discoveries = data["max_concurrent_discoveries"];
         if (data.contains("discovery_catchup_limit")) config.discovery_catchup_limit = data["discovery_catchup_limit"];

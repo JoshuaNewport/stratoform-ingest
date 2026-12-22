@@ -1,4 +1,5 @@
 #include "sci/l3/FrameStorageManager.h"
+#include "sci/core/Retention.h"
 #include "sci/core/AtomicFile.h"
 #include "sci/core/ZlibUtils.h"
 #include "sci/l3/ProductDatabase.h"
@@ -158,10 +159,11 @@ void FrameStorageManager::shutdown_async_storage() {
     async_storage_running_.store(false);
 }
 
-void FrameStorageManager::request_cleanup(int max_frames_per_station) {
+void FrameStorageManager::request_cleanup(int max_frames_per_station, int max_age_hours) {
     {
         std::lock_guard<std::mutex> lock(cleanup_mutex_);
         cleanup_requested_ = std::max(cleanup_requested_, max_frames_per_station);
+        cleanup_max_age_hours_ = max_age_hours;
     }
     cleanup_cv_.notify_one();
 }
@@ -258,10 +260,11 @@ void FrameStorageManager::cleanup_loop() {
         }
 
         int max_frames = cleanup_requested_;
+        const int max_age = cleanup_max_age_hours_;
         cleanup_requested_ = 0;
         lock.unlock();
         try {
-            cleanup_old_frames(max_frames);
+            cleanup_old_frames(max_frames, max_age);
         } catch (const std::exception& e) {
             log_error("Cleanup failed: " + std::string(e.what()));
         }
@@ -717,9 +720,13 @@ std::vector<FrameStorageManager::FrameMetadata> FrameStorageManager::scan_direct
     return frames;
 }
 
-void FrameStorageManager::cleanup_old_frames(int max_frames_per_station) {
-    log_info("Running cleanup, max_frames_per_station=" + std::to_string(max_frames_per_station));
+void FrameStorageManager::cleanup_old_frames(int max_frames_per_station, int max_age_hours) {
+    log_info("Running cleanup, max_frames_per_station=" + std::to_string(max_frames_per_station) +
+             " max_age_hours=" + std::to_string(max_age_hours));
     if (max_frames_per_station <= 0) return;
+    // Frames older than this go even when the station keeps fewer than
+    // max_frames_per_station (slow products, stations no longer monitored).
+    const std::string cutoff = sci::core::age_cutoff_stamp(max_age_hours);
 
     sqlite3* cleanup_db = db_;
     if (!cleanup_db) return;
@@ -760,9 +767,13 @@ void FrameStorageManager::cleanup_old_frames(int max_frames_per_station) {
     int total_deleted_count = 0;
 
     for (const auto& [group, timestamps] : timestamps_by_group) {
-        if (timestamps.size() <= (size_t)max_frames_per_station) continue;
-
-        size_t num_to_delete = timestamps.size() - max_frames_per_station;
+        // Timestamps are oldest first: drop the surplus over the count limit,
+        // then anything still older than the cutoff.
+        size_t num_to_delete = timestamps.size() > (size_t)max_frames_per_station
+                                   ? timestamps.size() - max_frames_per_station : 0;
+        while (!cutoff.empty() && num_to_delete < timestamps.size() && timestamps[num_to_delete] < cutoff)
+            ++num_to_delete;
+        if (num_to_delete == 0) continue;
         log_info("Cleaning up " + std::to_string(num_to_delete) + " timestamps for " + group.first + "/" + group.second);
 
         for (size_t i = 0; i < num_to_delete; ++i) {
@@ -810,6 +821,25 @@ void FrameStorageManager::cleanup_old_frames(int max_frames_per_station) {
     }
 
     if (del_stmt) sqlite3_finalize(del_stmt);
+
+    // Frame directories the index no longer knows (crash leftovers, older
+    // layouts): <base>/<station>/<product>/<timestamp>, by age only.
+    if (!cutoff.empty()) {
+        std::string base;
+        {
+            std::lock_guard<std::mutex> bpl(base_path_mutex_);
+            base = base_path_;
+        }
+        const auto swept = sci::core::prune_stamp_dirs(base, cutoff, 3);
+        if (swept.dirs > 0) {
+            log_info("Cleanup: removed " + std::to_string(swept.dirs) + " unindexed frame directories older than " +
+                     std::to_string(max_age_hours) + " h (" + std::to_string(swept.bytes / (1024 * 1024)) + " MB)");
+            total_deleted_size += swept.bytes;
+        }
+    }
+    if (total_deleted_count > 0)
+        log_info("Cleanup: removed " + std::to_string(total_deleted_count) + " frames (" +
+                 std::to_string(total_deleted_size / (1024 * 1024)) + " MB)");
 
     {
         std::lock_guard<std::mutex> sl(stats_mutex_);

@@ -176,6 +176,7 @@ json AdminAPI::handle_get_config() {
     return json{
         {"scan_interval_seconds", config.scan_interval_seconds},
         {"max_frames_per_station", config.max_frames_per_station},
+        {"max_frame_age_hours", config.max_frame_age_hours},
         {"cleanup_interval_seconds", config.cleanup_interval_seconds},
         {"auto_cleanup_enabled", config.auto_cleanup_enabled},
         {"fetcher_thread_pool_size", config.fetcher_thread_pool_size},
@@ -193,6 +194,7 @@ json AdminAPI::handle_post_config(const std::string& body) {
         
         if (data.contains("scan_interval_seconds")) config.scan_interval_seconds = data["scan_interval_seconds"];
         if (data.contains("max_frames_per_station")) config.max_frames_per_station = data["max_frames_per_station"];
+        if (data.contains("max_frame_age_hours")) config.max_frame_age_hours = data["max_frame_age_hours"];
         if (data.contains("cleanup_interval_seconds")) config.cleanup_interval_seconds = data["cleanup_interval_seconds"];
         if (data.contains("auto_cleanup_enabled")) config.auto_cleanup_enabled = data["auto_cleanup_enabled"];
         if (data.contains("fetcher_thread_pool_size")) config.fetcher_thread_pool_size = data["fetcher_thread_pool_size"];

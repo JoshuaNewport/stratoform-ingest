@@ -92,6 +92,7 @@ The `stratoform-l2` daemon provides a RESTful Admin API unless it is started wit
     "buffer_size_mb": 10,
     "cleanup_interval_seconds": 300,
     "fetcher_thread_pool_size": 4,
+    "max_frame_age_hours": 24,
     "max_frames_per_station": 30,
     "scan_interval_seconds": 30
 }

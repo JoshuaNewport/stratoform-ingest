@@ -16,6 +16,7 @@
 #include <queue>
 #include <nlohmann/json.hpp>
 #include "sci/l2/RadarFrame.h"
+#include "sci/core/Retention.h"
 #include "sci/core/ThreadPool.h"
 #include "sci/core/BufferPool.h"
 
@@ -73,7 +74,8 @@ struct FrameFetcherConfig {
     };
 
     int scan_interval_seconds = 30;       // How often to check S3
-    int max_frames_per_station = 30;      // Max local cache
+    int max_frames_per_station = 30;      // Max local cache (capped at sci::core::kClientFrameLimit)
+    int max_frame_age_hours = sci::core::max_frame_age_hours();  // 0 = no age limit
     int cleanup_interval_seconds = 300;   // Auto-cleanup interval
     bool auto_cleanup_enabled = true;
     bool catchup_enabled = true;          // Whether to fetch historical frames on startup

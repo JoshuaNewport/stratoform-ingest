@@ -14,6 +14,7 @@
 #include <list>
 #include <optional>
 #include <nlohmann/json.hpp>
+#include "sci/core/Retention.h"
 #include "sci/core/ThreadPool.h"
 #include "sci/l3/BufferPool.h"
 #include <aws/s3/S3Client.h>
@@ -39,7 +40,11 @@ struct FrameFetcherConfig {
     std::vector<std::string> products = {};
 
     int scan_interval_seconds = 10;
-    int max_frames_per_station = 100;
+    // Newest frames kept per station and product (capped at the client's
+    // limit, sci::core::kClientFrameLimit) and oldest frame age kept
+    // (0 = no age limit). See sci/core/Retention.h.
+    int max_frames_per_station = sci::core::kClientFrameLimit;
+    int max_frame_age_hours = sci::core::max_frame_age_hours();
     
     int thread_pool_size = 16;
     int max_concurrent_discoveries = 32;
