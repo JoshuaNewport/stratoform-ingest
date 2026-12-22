@@ -1,0 +1,164 @@
+# stratoform-models
+
+Writes NWP model runs as `.RDA` grid frames, the same files, index and layout
+rules as the radar and MRMS daemons: the HRRR and the GFS, each in its own
+thread so a long GFS run never holds up the hourly HRRR.
+
+For every forecast hour of the newest runs it reads the `.idx` inventory,
+downloads only the GRIB2 messages it needs by byte range (AWS
+`noaa-hrrr-bdp-pds` / `noaa-gfs-bdp-pds`, NOMADS as fallback), decodes them in
+memory with ecCodes, maps them onto a regular latitude/longitude grid and
+writes one 16-bit Cartesian frame per product. HRRR: its Lambert conformal
+grid reprojected (bilinear, 0.04° by default) over CONUS. GFS: its own 0.25°
+points over 0-75°N, 180-20°W (North America, the eastern Pacific and the
+Atlantic hurricane basin). No GRIB is kept on disk.
+
+```bash
+build/release/bin/stratoform-models --once --models hrrr --max-fh 3 --keep-runs 1 --data-dir /tmp/models
+build/release/bin/stratoform-models --once --models gfs --gfs-max-fh 12 --data-dir /tmp/models
+```
+
+## Options
+
+```
+--data-dir DIR        Output directory (default $SC_DATA_ROOT/models)
+--once                One pass, then exit
+--models LIST         hrrr,gfs (default both; or SC_MODELS_LIST)
+--interval N          Seconds between passes (default 180)
+--max-fh N            Last forecast hour (default 48: hourly runs stop at 18,
+                      the 00/06/12/18z runs go to 48; 18 or less skips the 48 h runs)
+--keep-runs N         Newest runs kept (default 3), plus the newest 00/06/12/18z run
+--grid-step DEG       HRRR output grid step (default 0.04)
+--gfs-max-fh N        Last GFS forecast hour (default 384)
+--gfs-step N          Hours between GFS frames, 3 or 6 (default 6)
+--threads N           Parallel byte-range downloads (default 8)
+--nomads-only         Skip the AWS bucket (or SC_MODELS_NOMADS_ONLY=1)
+```
+
+A pass works newest run first and fills in any hour a kept run lacks; an hour
+that is not published yet ends that run for the pass. Then it brings the newest
+00/06/12/18z run out to F48. That run is kept beside the newest hourly runs, and
+the 00/06/12/18z run before it stays until the new one has all 49 hours, so a
+48-hour forecast is always on disk. One hour of all products took 80-100 s
+in testing, nearly all of it download.
+
+GFS (runs at 00/06/12/18z, out about 3.5-5 h later): a pass works on the
+newest run and, until it has every hour, the one before it. Frames every 6 h
+F000-F384 (65 frames, about 40 s each). The newest run is kept, plus the
+previous one until the newest is complete. GFS passes run at least every 10
+minutes. The app's GFS entry expects the 6-hour step; with `--gfs-step 3` set
+`"hourStep": 3` on the GFS model in the app's `models.json`.
+
+## Layout
+
+```
+models/
+├── .owner                             "models"
+├── index.db                           frames table, as l3/ and mrms/
+├── HRRR/<product>/<run>/fFF.RDA       run = YYYYMMDD_HH0000 (UTC)
+└── GFS/<product>/<run>/fFFF.RDA
+```
+
+Index rows: `station` = `HRRR` / `GFS`, `product_name` = product id, `timestamp` = run
+time, `filename` = `fFF.RDA` (GFS `fFFF.RDA`). The frame's own `t` is the valid time. The data
+server answers `/api/index?station=HRRR&product=<id>` and serves
+`/radar/HRRR/<product>/<run>/fFF.RDA` like any radar frame.
+
+## HRRR products
+
+Values are stored in display units; `qmin`/`qmax` in the frame metadata give
+the scale. Empty cells are outside the model domain (or no echo, for `refc`).
+
+Products with an hourly maximum or an accumulation have no F00.
+
+| Product | Code | Field | Unit |
+| --- | --- | --- | --- |
+| `sbcape`, `mlcape`, `mucape` | 3001-3003 | CAPE surface, 90-0 mb, 255-0 mb | J/kg |
+| `cape03` | 3015 | CAPE 0-3000 m | J/kg |
+| `sbcin`, `mlcin` | 3014, 3004 | CIN surface, 90-0 mb, as a positive number | J/kg |
+| `lftx` | 3017 | lifted index 500-1000 mb | °C |
+| `lcl` | 3016 | LCL height minus ground height | m AGL |
+| `shear01`, `shear06` | 3018, 3005 | 0-1 / 0-6 km bulk wind difference (VUCSH, VVCSH) | kt |
+| `srh01`, `srh03` | 3006, 3007 | 0-1 / 0-3 km storm-relative helicity | m²/s² |
+| `stp` | 3019 | fixed-layer significant tornado parameter (SPC), from surface CAPE, CIN, LCL, 0-1 km SRH, 0-6 km shear | - |
+| `uh25`, `uh03` | 3020, 3021 | hourly max updraft helicity 2-5 / 0-3 km (MXUPHL) | m²/s² |
+| `updraft` | 3023 | hourly max updraft (MAXUVV 100-1000 mb) | m/s |
+| `hail` | 3022 | hourly max hail size in the column (HAIL) | in |
+| `ltng` | 3024 | lightning threat (LTNG) | flashes/km²/5 min |
+| `t2m`, `td2m` | 3008, 3009 | 2 m temperature and dew point | °F |
+| `rh2m` | 3027 | 2 m relative humidity | % |
+| `wind10` | 3025 | 10 m wind speed | kt |
+| `gust` | 3010 | surface wind gust | kt |
+| `mslp` | 3026 | sea level pressure (MSLMA) | mb |
+| `h500` | 3031 | 500 mb height | dam |
+| `wind250`, `wind500`, `wind850` | 3033, 3032, 3035 | wind speed at 250 / 500 / 850 mb | kt |
+| `t850` | 3034 | 850 mb temperature | °C |
+| `refc` | 3011 | composite reflectivity, 0 dBZ and up | dBZ |
+| `refd1km` | 3040 | reflectivity 1 km AGL, 0 dBZ and up | dBZ |
+| `maxref` | 3042 | hourly max reflectivity 1 km AGL | dBZ |
+| `retop` | 3041 | echo top | kft |
+| `qpf01` | 3012 | last hour's precipitation (APCP) | in |
+| `qpftot` | 3036 | precipitation since the run started (APCP) | in |
+| `pwat` | 3030 | precipitable water | in |
+| `ptype` | 3039 | precipitation type: 1 rain, 2 snow, 3 sleet, 4 freezing rain (most hazardous of CRAIN, CSNOW, CICEP, CFRZR) | category |
+| `snowtot` | 3037 | snowfall since the run started (ASNOW) | in |
+| `frzrtot` | 3038 | freezing rain since the run started (FRZR) | in |
+| `cloud` | 3029 | total cloud cover | % |
+| `vis` | 3028 | surface visibility | mi |
+| `irsat`, `wvsat` | 3043, 3045 | simulated GOES brightness temperature, 10.7 µm IR (SBT124) / 6.7 µm water vapor (SBT123) | °C |
+| `smoke` | 3013 | near-surface smoke (MASSDEN 8 m) | µg/m³ |
+| `smokecol` | 3044 | vertically integrated smoke (COLMD) | mg/m² |
+| `mucin` | 3046 | CIN 255-0 mb, as a positive number | J/kg |
+| `bestli` | 3047 | best (4-layer) lifted index 180-0 mb | °C |
+| `lfc` | 3048 | level of free convection minus ground height | m AGL |
+| `el` | 3049 | equilibrium level | kft MSL |
+| `lapse75` | 3050 | 700-500 mb lapse rate | °C/km |
+| `stmotion` | 3051 | Bunkers right-mover storm motion speed (USTM/VSTM 0-6 km) | kt |
+| `vil` | 3052 | vertically integrated liquid | kg/m² |
+| `downdraft` | 3053 | hourly max downdraft (MAXDVV 100-1000 mb), as a positive speed | m/s |
+| `vort01` | 3054 | hourly max 0-1 km relative vorticity | 10⁻³/s |
+| `feelslike` | 3055 | apparent temperature: NWS wind chill (≤50 °F, >3 mph) / heat index (≥80 °F) from 2 m T, RH, 10 m wind | °F |
+| `windmax10` | 3056 | hourly max 10 m wind | kt |
+| `wind80` | 3057 | 80 m wind speed | kt |
+| `hpbl` | 3058 | boundary layer height | m |
+| `tskin` | 3059 | skin (surface) temperature | °F |
+| `h700`, `h850` | 3060, 3061 | 700 / 850 mb height | dam |
+| `wind300`, `wind700`, `wind925` | 3062-3064 | wind speed at 300 / 700 / 925 mb | kt |
+| `t500`, `t700`, `t925` | 3065-3067 | temperature at 500 / 700 / 925 mb | °C |
+| `td850`, `td700` | 3068, 3069 | dew point at 850 / 700 mb | °C |
+| `vv700` | 3070 | 700 mb vertical velocity (DZDT), up positive | cm/s |
+| `frzlvl` | 3071 | freezing level (HGT 0C isotherm) | kft MSL |
+| `prate` | 3072 | precipitation rate | in/h |
+| `snow01` | 3073 | last hour's new snow water equivalent at 10:1 | in |
+| `snod` | 3074 | snow depth | in |
+| `cpofp` | 3075 | percent of precipitation frozen | % |
+| `lcdc`, `mcdc`, `hcdc` | 3076-3078 | low / mid / high cloud cover | % |
+| `ceiling` | 3079 | cloud ceiling (60 = none) | kft AGL |
+| `cloudbase`, `cloudtop` | 3080, 3081 | cloud base / top | kft MSL |
+| `aod` | 3082 | aerosol optical thickness (AOTK) | - |
+
+## GFS products
+
+Same ids, units and meaning as the HRRR products of the same name; codes
+3101-3148. Accumulations, maxima and minima cover the last 6 hours and have no
+F000.
+
+`sbcape`, `mlcape`, `mucape`, `sbcin`, `mlcin`, `lftx`, `bestli` (4LFTX
+surface), `srh03`, `shear500` (10 m to 500 mb bulk wind difference, kt; the
+GFS has no 0-6 km shear field), `lapse75`, `stmotion`, `t2m`, `td2m`, `rh2m`,
+`feelslike` (the GFS's own APTMP), `tmax`, `tmin` (6-hour max / min 2 m
+temperature, °F), `wind10`, `gust`, `mslp` (PRMSL), `hpbl`, `h500`, `h700`,
+`h850`, `wind250`, `wind500`, `wind700`, `wind850`, `t500`, `t700`, `t850`,
+`rh700` (%), `vort500` (500 mb absolute vorticity, 10⁻⁵/s), `frzlvl`, `refc`,
+`qpf06` (6-hour precipitation, in), `qpftot`, `pwat`, `prate`, `ptype`, `snod`,
+`cpofp`, `cloud`, `lcdc`, `mcdc`, `hcdc`, `vis`, `ceiling`.
+
+
+HRRR: about 70 MB per forecast hour for all products: ~2.3 GB for three F00-F18
+runs and ~2 GB for a F00-F48 run, so 4-6 GB in all (more while a new 48 h run
+comes in beside the previous one). Each hour downloads about 50 MB of GRIB
+byte ranges.
+
+GFS: about 10 MB per frame (641x301 cells, 48 products), ~650 MB per
+F000-F384 run, at most two runs on disk. A frame took about 40 s to download and
+write in testing, so a full run takes about 45 minutes.

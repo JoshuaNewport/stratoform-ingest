@@ -9,5 +9,6 @@ inline constexpr const char* kNexradLevel2Bucket = "unidata-nexrad-level2";
 inline constexpr const char* kNexradLevel3Bucket = "unidata-nexrad-level3";
 inline constexpr const char* kMrmsBucket = "noaa-mrms-pds";
 inline constexpr const char* kHrrrBucket = "noaa-hrrr-bdp-pds";
+inline constexpr const char* kGfsBucket = "noaa-gfs-bdp-pds";
 
 } // namespace sci::aws

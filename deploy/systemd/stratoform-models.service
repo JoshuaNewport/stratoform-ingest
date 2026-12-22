@@ -1,0 +1,28 @@
+[Unit]
+Description=StratoForm model run (HRRR) ingest daemon
+After=network-online.target
+Wants=network-online.target
+# A refused data root (.owner check) fails every start; give up after 5 tries.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=stratoform
+Group=stratoform
+Environment=SC_DATA_ROOT=/srv/stratoform/data
+EnvironmentFile=-/etc/stratoform/stratoform.env
+# The data root is created and claimed (.owner) by the daemon itself.
+WorkingDirectory=/srv/stratoform
+ExecStart=/opt/stratoform/bin/stratoform-models
+Restart=on-failure
+RestartSec=10
+# No admin API; looks for new forecast hours every 180 s (--interval).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/stratoform
+
+[Install]
+WantedBy=multi-user.target

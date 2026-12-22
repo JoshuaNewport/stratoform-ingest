@@ -13,3 +13,7 @@ endif()
 if(TARGET sci_mrms)
     add_subdirectory(stratoform-mrms)
 endif()
+
+if(TARGET sci_models)
+    add_subdirectory(stratoform-models)
+endif()

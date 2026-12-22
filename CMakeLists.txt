@@ -10,6 +10,7 @@ include(SciBuildFlags)
 option(SCI_BUILD_L2   "Build the NEXRAD Level II library, daemon and tools"  ON)
 option(SCI_BUILD_L3   "Build the NEXRAD Level III library, daemon and tools" ON)
 option(SCI_BUILD_MRMS "Build the MRMS processor (needs ecCodes and Level III)" ON)
+option(SCI_BUILD_MODELS "Build the model run (HRRR) processor (needs ecCodes and Level III)" ON)
 option(ENABLE_TESTING "Build and register the test executables" OFF)
 
 if(SCI_BUILD_MRMS AND NOT SCI_BUILD_L3)
@@ -62,6 +63,10 @@ endif()
 
 if(SCI_BUILD_MRMS)
     add_subdirectory(mrms)
+endif()
+
+if(SCI_BUILD_MODELS)
+    add_subdirectory(models)
 endif()
 
 add_subdirectory(apps)
