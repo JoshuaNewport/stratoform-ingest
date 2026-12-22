@@ -1,10 +1,12 @@
-// NWP model -> .RDA grid processor (stratoform-models): HRRR and GFS.
+// NWP model -> .RDA grid processor (stratoform-models): HRRR, GFS, RRFS and
+// the GEFS ensemble mean and spread.
 //
 // For every forecast hour of the newest runs this reads only the GRIB2
 // messages it needs (byte ranges found through the .idx inventory) from the
 // NOAA Open Data bucket of the model, with NOMADS as fallback, derives the
-// display products, maps them onto a regular latitude/longitude grid (HRRR:
-// from its Lambert conformal grid; GFS: cut from its global 0.25 degree grid)
+// display products, maps them onto a regular latitude/longitude grid (HRRR,
+// RRFS: from their Lambert conformal grids; GFS, GEFS: cut from their global
+// latitude/longitude grids)
 // and writes one Cartesian ("f":"g") .RDA frame per product and hour with
 // the Level III RDA writer, exactly as stratoform-mrms writes its grids.
 // Nothing else is kept on disk. Each model runs in its own thread.
@@ -14,11 +16,13 @@
 //   index.db                                frames table, as l3/ and mrms/
 //   HRRR/<product>/<run YYYYMMDD_HH0000>/fFF.RDA
 //   GFS/<product>/<run>/fFFF.RDA
+//   RRFS/<product>/<run>/fFFF.RDA
+//   GEFS/<product>/<run>/fFFF.RDA
 //
-// One index row per frame: station = model ("HRRR", "GFS"), product_name =
-// product id, timestamp = run time, filename = fFF.RDA. The frame's own "t"
-// is the valid time. Values are stored 16-bit in display units (see the
-// product tables).
+// One index row per frame: station = model ("HRRR", "GFS", "RRFS", "GEFS"),
+// product_name = product id, timestamp = run time, filename = fFF.RDA. The
+// frame's own "t" is the valid time. Values are stored 8- or 16-bit in
+// display units (see the product tables).
 
 #include "sci/models/ModelsProcessor.h"
 #include "sci/core/DataRoot.h"
@@ -1181,8 +1185,8 @@ long long objectSize(const Source& src) {
 
 // ------------------------------------------------------------------ GRIB
 
-// The source grid: HRRR's Lambert conformal grid or the GFS's regular
-// latitude/longitude grid.
+// The source grid: a Lambert conformal grid (HRRR, RRFS) or a regular
+// latitude/longitude grid (GFS, GEFS).
 struct SourceGrid {
     bool latlon = false;
     long nx = 0, ny = 0;
@@ -1938,8 +1942,8 @@ std::tm cycleFloor(const ModelDef& m, std::time_t t) {
 
 // One pass. HRRR: the newest `keepRuns` runs, newest first, finishing any
 // hours they lack; then the newest 00/06/12/18z run out to 48 h, and the one
-// before it while the newest is still coming in. GFS: the newest run and,
-// until it is complete, the one before it.
+// before it while the newest is still coming in. GFS, RRFS, GEFS: the newest
+// run and, until it is complete, the one before it.
 void runPass(const ModelDef& m, const Options& o, sqlite3* db) {
     const std::tm now = cycleFloor(m, std::time(nullptr));
     if (m.station == std::string("HRRR")) {

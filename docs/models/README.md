@@ -1,21 +1,31 @@
 # stratoform-models
 
 Writes NWP model runs as `.RDA` grid frames, the same files, index and layout
-rules as the radar and MRMS daemons: the HRRR and the GFS, each in its own
-thread so a long GFS run never holds up the hourly HRRR.
+rules as the radar and MRMS daemons: the HRRR, the GFS, the RRFS and the GEFS
+ensemble mean and spread, each in its own thread so a long GFS or GEFS run
+never holds up the hourly HRRR.
 
 For every forecast hour of the newest runs it reads the `.idx` inventory,
 downloads only the GRIB2 messages it needs by byte range (AWS
-`noaa-hrrr-bdp-pds` / `noaa-gfs-bdp-pds`, NOMADS as fallback), decodes them in
-memory with ecCodes, maps them onto a regular latitude/longitude grid and
-writes one 16-bit Cartesian frame per product. HRRR: its Lambert conformal
-grid reprojected (bilinear, 0.04° by default) over CONUS. GFS: its own 0.25°
-points over 0-75°N, 180-20°W (North America, the eastern Pacific and the
-Atlantic hurricane basin). No GRIB is kept on disk.
+`noaa-hrrr-bdp-pds` / `noaa-gfs-bdp-pds` / `noaa-rrfs-ops-pds` /
+`noaa-gefs-pds`, NOMADS as fallback), decodes them in memory with ecCodes,
+maps them onto a regular latitude/longitude grid and writes one Cartesian
+frame per product (16-bit for CAPE, CIN, helicity, precipitation, pressure and
+the like, 8-bit otherwise). HRRR and RRFS: their Lambert conformal grids
+reprojected (bilinear, 0.04°) over CONUS. GFS: its own 0.25° points over
+0-75°N, 180-20°W (North America, the eastern Pacific and the Atlantic
+hurricane basin). GEFS: its 0.25° (and, for the levels only there, 0.5°)
+points. No GRIB is kept on disk.
+
+A product whose field a model's files do not carry is never listed: the
+daemon would look for it again in every hour on every pass. Two products of
+one model may not share an id (the id names the frame's folder); the daemon
+refuses to start if they do.
 
 ```bash
 build/release/bin/stratoform-models --once --models hrrr --max-fh 3 --keep-runs 1 --data-dir /tmp/models
 build/release/bin/stratoform-models --once --models gfs --gfs-max-fh 12 --data-dir /tmp/models
+build/release/bin/stratoform-models --once --models rrfs --data-dir /tmp/models
 ```
 
 ## Options
@@ -23,7 +33,7 @@ build/release/bin/stratoform-models --once --models gfs --gfs-max-fh 12 --data-d
 ```
 --data-dir DIR        Output directory (default $SC_DATA_ROOT/models)
 --once                One pass, then exit
---models LIST         hrrr,gfs (default both; or SC_MODELS_LIST)
+--models LIST         hrrr,gfs,rrfs,gefs (default all; or SC_MODELS_LIST)
 --interval N          Seconds between passes (default 180)
 --max-fh N            Last forecast hour (default 48: hourly runs stop at 18,
                       the 00/06/12/18z runs go to 48; 18 or less skips the 48 h runs)
@@ -32,7 +42,7 @@ build/release/bin/stratoform-models --once --models gfs --gfs-max-fh 12 --data-d
 --gfs-max-fh N        Last GFS forecast hour (default 384)
 --gfs-step N          Hours between GFS frames, 3 or 6 (default 6)
 --threads N           Parallel byte-range downloads (default 8)
---nomads-only         Skip the AWS bucket (or SC_MODELS_NOMADS_ONLY=1)
+--nomads-only         Skip the AWS buckets (or SC_MODELS_NOMADS_ONLY=1)
 ```
 
 A pass works newest run first and fills in any hour a kept run lacks; an hour
@@ -56,11 +66,13 @@ models/
 ├── .owner                             "models"
 ├── index.db                           frames table, as l3/ and mrms/
 ├── HRRR/<product>/<run>/fFF.RDA       run = YYYYMMDD_HH0000 (UTC)
-└── GFS/<product>/<run>/fFFF.RDA
+├── GFS/<product>/<run>/fFFF.RDA
+├── RRFS/<product>/<run>/fFFF.RDA
+└── GEFS/<product>/<run>/fFFF.RDA
 ```
 
-Index rows: `station` = `HRRR` / `GFS`, `product_name` = product id, `timestamp` = run
-time, `filename` = `fFF.RDA` (GFS `fFFF.RDA`). The frame's own `t` is the valid time. The data
+Index rows: `station` = `HRRR` / `GFS` / `RRFS` / `GEFS`, `product_name` = product id,
+`timestamp` = run time, `filename` = `fFF.RDA` (GFS, RRFS, GEFS `fFFF.RDA`). The frame's own `t` is the valid time. The data
 server answers `/api/index?station=HRRR&product=<id>` and serves
 `/radar/HRRR/<product>/<run>/fFF.RDA` like any radar frame.
 
@@ -153,6 +165,39 @@ temperature, °F), `wind10`, `gust`, `mslp` (PRMSL), `hpbl`, `h500`, `h700`,
 `qpf06` (6-hour precipitation, in), `qpftot`, `pwat`, `prate`, `ptype`, `snod`,
 `cpofp`, `cloud`, `lcdc`, `mcdc`, `hcdc`, `vis`, `ceiling`.
 
+Pressure levels (for soundings and cross sections): `t`, `rh`, `wind`, `wdir`
+at 1000-10 mb as `pgrb2.0p25` carries them. It has no dewpoint aloft (the app
+derives it from RH), none of the 875/825/775/725/225/175/125 mb levels, and no
+wind at 10 mb: `wind10`/`wdir10` are always the 10 m wind.
+
+## RRFS products
+
+Operational RRFS, CONUS 3 km, hourly runs; the 00/06/12/18z runs go to 60 h,
+the others to 18 h. Frames every hour (`fFFF.RDA`), the newest two runs kept.
+Each hour reads two files from `noaa-rrfs-ops-pds`:
+`rrfs.tHHz.prslev.3km.fFFF.conus.grib2` for the pressure levels and
+`rrfs.tHHz.2dfld.3km.fFFF.conus.grib2` for every surface and column field
+(`prslev` holds no surface fields). Codes 4001-4015 and 4100 up; same ids and
+units as HRRR:
+
+`refc`, `t2m`, `td2m`, `rh2m`, `wind10`, `wdir10`, `gust`, `mslp` (MSLET; RRFS
+has no MSLMA), `sbcape`, `mlcape`, `sbcin`, `pwat`, `qpf01`, `ptype`, `cloud`,
+and `t`, `td`, `rh`, `wind`, `wdir` at every level 1000-100 mb.
+
+## GEFS products
+
+The GEFS ensemble mean (`geavg`) and spread (`gespr`, the 31 members'
+standard deviation), runs at 00/06/12/18z, frames every 6 h to 240 h, the
+newest two runs kept. Fields come from the 0.25° `pgrb2s` files, then the 0.5°
+`pgrb2a` files for the levels the first lack. Codes 5001 up:
+
+`t2m`, `td2m`, `rh2m`, `wind10`, `wdir10`, `gust`, `mslp` (PRMSL), `sbcape`,
+`pwat`, `qpf06`, `cloud` (total cloud cover averaged over the last 6 hours, the
+only form GEFS has; no F000), `t` and `rh` at 1000/925/850/700/500/250/200/100
+mb, `wind` and `wdir` also at 400/300 mb.
+
+Spread (codes 5300-5305, in the mean's units): `t2m_spread`, `td2m_spread`,
+`gust_spread`, `mslp_spread`, `qpf06_spread`, `t850_spread`.
 
 HRRR: about 70 MB per forecast hour for all products: ~2.3 GB for three F00-F18
 runs and ~2 GB for a F00-F48 run, so 4-6 GB in all (more while a new 48 h run

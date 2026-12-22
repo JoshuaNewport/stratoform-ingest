@@ -1,12 +1,13 @@
 /**
- * ModelsProcessor.h - NWP model runs (HRRR) -> .RDA grid frames.
+ * ModelsProcessor.h - NWP model runs (HRRR, GFS, RRFS, GEFS) -> .RDA grid
+ * frames.
  *
- * Fetches the wanted fields of every forecast hour of the newest HRRR runs
- * (byte ranges found through the .idx inventory, from the NOAA HRRR bucket
- * with NOMADS as fallback), derives the display products, reprojects them
- * from the model's Lambert grid onto a regular latitude/longitude grid and
- * writes one Cartesian ("f":"g") .RDA frame per product and hour under the
- * pseudo-station "HRRR". No GRIB is kept on disk.
+ * Fetches the wanted fields of every forecast hour of each model's newest
+ * runs (byte ranges found through the .idx inventory, from the model's NOAA
+ * Open Data bucket with NOMADS as fallback), derives the display products,
+ * maps them onto a regular latitude/longitude grid and writes one Cartesian
+ * ("f":"g") .RDA frame per product and hour under the model's pseudo-station
+ * ("HRRR", "GFS", "RRFS", "GEFS"). No GRIB is kept on disk.
  */
 
 #pragma once

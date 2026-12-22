@@ -1,4 +1,4 @@
-# libsci_models - NWP model grids (HRRR) -> .RDA grid frames. Built only when
+# libsci_models - NWP model grids (HRRR, GFS, RRFS, GEFS) -> .RDA grid frames. Built only when
 # ecCodes is found, like the MRMS processor.
 find_path(MODELS_ECCODES_INCLUDE_DIR eccodes.h)
 find_library(MODELS_ECCODES_LIBRARY NAMES eccodes)
@@ -22,7 +22,7 @@ target_link_libraries(sci_models
         sci_core
     PRIVATE
         sci_l3              # RDA writer and grid frame type
-        sci_aws             # S3 access to the HRRR bucket
+        sci_aws             # S3 access to the NOAA model buckets
         CURL::libcurl
         ${SCI_SQLITE3_TARGET}
         ${MODELS_ECCODES_LIBRARY}

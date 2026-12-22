@@ -1,5 +1,5 @@
 [Unit]
-Description=StratoForm model run (HRRR) ingest daemon
+Description=StratoForm model run (HRRR, GFS, RRFS, GEFS) ingest daemon
 After=network-online.target
 Wants=network-online.target
 # A refused data root (.owner check) fails every start; give up after 5 tries.
