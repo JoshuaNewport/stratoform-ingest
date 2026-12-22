@@ -694,21 +694,21 @@ const std::vector<ProductSpec>& gfsProducts() {
 
 const std::vector<ProductSpec>& rrfsProducts() {
     static const std::vector<ProductSpec> kProducts = {
-        {"refc", 4001, {{"REFC", "entire atmosphere"}}, Combine::None, 1.0, 0.0, -20.0f, 80.0f, 0.0},
+        {"refc", 4001, {{"REFC", kColumn}}, Combine::None, 1.0, 0.0, -20.0f, 80.0f, 0.0},
         {"t2m", 4002, {{"TMP", "2 m above ground"}}, Combine::None, 1.8, -459.67, -80.0f, 140.0f, -1e9},
         {"td2m", 4003, {{"DPT", "2 m above ground"}}, Combine::None, 1.8, -459.67, -80.0f, 100.0f, -1e9},
         {"rh2m", 4004, {{"RH", "2 m above ground"}}, Combine::None, 1.0, 0.0, 0.0f, 100.0f, -1e9},
         {"wind10", 4005, {{"UGRD", "10 m above ground"}, {"VGRD", "10 m above ground"}}, Combine::Hypot, kKnots, 0.0, 0.0f, 200.0f, -1e9},
         {"wdir10", 4006, {{"UGRD", "10 m above ground"}, {"VGRD", "10 m above ground"}}, Combine::Wdir, 1.0, 0.0, 0.0f, 360.0f, -1e9},
         {"gust", 4007, {{"GUST", "surface"}}, Combine::None, kKnots, 0.0, 0.0f, 200.0f, -1e9},
-        {"mslp", 4008, {{"MSLMA", "mean sea level"}}, Combine::None, 0.01, 0.0, 900.0f, 1100.0f, -1e9},
+        {"mslp", 4008, {{"MSLET", "mean sea level"}}, Combine::None, 0.01, 0.0, 900.0f, 1100.0f, -1e9},
         {"sbcape", 4009, {{"CAPE", "surface"}}, Combine::None, 1.0, 0.0, 0.0f, 10000.0f, -1e9},
         {"mlcape", 4010, {{"CAPE", "90-0 mb above ground"}}, Combine::None, 1.0, 0.0, 0.0f, 10000.0f, -1e9},
         {"sbcin", 4011, {{"CIN", "surface"}}, Combine::None, -1.0, 0.0, 0.0f, 1500.0f, -1e9},
         {"pwat", 4012, {{"PWAT", kColumn}}, Combine::None, kInPerMm, 0.0, 0.0f, 4.0f, -1e9},
         {"qpf01", 4013, {{"APCP", "surface", "acc1"}}, Combine::None, kInPerMm, 0.0, 0.0f, 12.0f, -1e9},
         {"ptype", 4014, {{"CRAIN", "surface"}, {"CSNOW", "surface"}, {"CICEP", "surface"}, {"CFRZR", "surface"}}, Combine::PType, 1.0, 0.0, 0.0f, 5.0f, 0.5},
-        {"cloud", 4015, {{"TCDC", "entire atmosphere"}}, Combine::None, 1.0, 0.0, 0.0f, 100.0f, -1e9},
+        {"cloud", 4015, {{"TCDC", kColumn}}, Combine::None, 1.0, 0.0, 0.0f, 100.0f, -1e9},
         {"t1000", 4100, {{"TMP", "1000 mb"}}, Combine::None, 1.0, -273.15, -110.0f, 60.0f, -1e9},
         {"td1000", 4101, {{"DPT", "1000 mb"}}, Combine::None, 1.0, -273.15, -140.0f, 40.0f, -1e9},
         {"rh1000", 4102, {{"RH", "1000 mb"}}, Combine::None, 1.0, 0.0, 0.0f, 100.0f, -1e9},
@@ -1044,12 +1044,22 @@ std::string gfsFile(const std::tm& cycle, int fh) {
     return buf;
 }
 
-// RRFS (deterministic, CONUS, 3km) - surface + pressure level files.
+// RRFS (deterministic, CONUS, 3km) - pressure level file (primary) + 2dfld (secondary).
 // Operational RRFS on AWS/NOMADS: rrfs.YYYYMMDD/HH/rrfs.tHHz.prslev.3km.fFFF.conus.grib2
 std::string rrfsFile(const std::tm& cycle, int fh) {
     char buf[160];
     std::snprintf(buf, sizeof buf,
                   "rrfs.%04d%02d%02d/%02d/rrfs.t%02dz.prslev.3km.f%03d.conus.grib2",
+                  cycle.tm_year + 1900, cycle.tm_mon + 1, cycle.tm_mday, cycle.tm_hour, cycle.tm_hour, fh);
+    return buf;
+}
+// RRFS 2D fields (rrfs.tHHz.2dfld.3km.fFFF.conus.grib2): every surface and
+// column product (2 m, 10 m, REFC, CAPE/CIN, PWAT, APCP, ptype, clouds, MSLET).
+// prslev carries only the isobaric levels.
+std::string rrfs2dFile(const std::tm& cycle, int fh) {
+    char buf[160];
+    std::snprintf(buf, sizeof buf,
+                  "rrfs.%04d%02d%02d/%02d/rrfs.t%02dz.2dfld.3km.f%03d.conus.grib2",
                   cycle.tm_year + 1900, cycle.tm_mon + 1, cycle.tm_mday, cycle.tm_hour, cycle.tm_hour, fh);
     return buf;
 }
@@ -1122,7 +1132,7 @@ const ModelDef& rrfsModel() {
     static const ModelDef m{"rrfs", "RRFS", "noaa-rrfs-ops-pds",
                             "https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/prod/",
                             &rrfsProducts(),
-                            OutputGrid{}, 1, 1, rrfsFile, nullptr, rrfsLastHour, rrfsStep, 2, 3};
+                            OutputGrid{}, 1, 1, rrfsFile, rrfs2dFile, rrfsLastHour, rrfsStep, 2, 3};
     return m;
 }
 
