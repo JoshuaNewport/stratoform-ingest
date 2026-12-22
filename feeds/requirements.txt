@@ -1,0 +1,5 @@
+# Debian/Ubuntu: apt install python3-gdal python3-numpy python3-netcdf4 python3-shapely
+numpy
+GDAL
+netCDF4
+shapely

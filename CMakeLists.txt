@@ -11,6 +11,7 @@ option(SCI_BUILD_L2   "Build the NEXRAD Level II library, daemon and tools"  ON)
 option(SCI_BUILD_L3   "Build the NEXRAD Level III library, daemon and tools" ON)
 option(SCI_BUILD_MRMS "Build the MRMS processor (needs ecCodes and Level III)" ON)
 option(SCI_BUILD_MODELS "Build the model run (HRRR, GFS, RRFS, GEFS) processor (needs ecCodes and Level III)" ON)
+option(SCI_BUILD_FEEDS "Install the stratoform-feeds daemon (Python; extra map layers)" ON)
 option(ENABLE_TESTING "Build and register the test executables" OFF)
 
 if(SCI_BUILD_MRMS AND NOT SCI_BUILD_L3)
@@ -70,6 +71,10 @@ if(SCI_BUILD_MODELS)
 endif()
 
 add_subdirectory(apps)
+
+if(SCI_BUILD_FEEDS)
+    add_subdirectory(feeds)
+endif()
 
 if(ENABLE_TESTING)
     add_subdirectory(tests)

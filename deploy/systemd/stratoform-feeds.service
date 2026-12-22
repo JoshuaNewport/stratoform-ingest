@@ -1,0 +1,27 @@
+[Unit]
+Description=StratoForm feeds daemon (extra vector map layers)
+After=network-online.target
+Wants=network-online.target
+# A refused data root (.owner check) fails every start; give up after 5 tries.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=stratoform
+Group=stratoform
+Environment=SC_DATA_ROOT=/srv/stratoform/data
+EnvironmentFile=-/etc/stratoform/stratoform.env
+WorkingDirectory=/srv/stratoform
+ExecStart=/opt/stratoform/bin/stratoform-feeds
+Restart=on-failure
+RestartSec=10
+# No admin API. Writes $SC_DATA_ROOT/feeds; the data server reads it.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/stratoform
+
+[Install]
+WantedBy=multi-user.target

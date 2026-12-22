@@ -1,0 +1,155 @@
+"""NHC tropical outlook, NWPS river gauges in flood, NIFC fire perimeters and
+NASA FIRMS satellite fire detections."""
+
+import csv
+import io
+from datetime import datetime, timezone
+from urllib.parse import urlencode
+
+from .common import *  # noqa: F401,F403
+from .common import _geojson_out, log
+
+NHC_MS = "https://mapservices.weather.noaa.gov/tropical/rest/services/tropical/NHC_tropical_weather/MapServer/"
+RIV_MS = "https://mapservices.weather.noaa.gov/eventdriven/rest/services/water/riv_gauges/MapServer/0/query"
+WFIGS = ("https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/"
+         "WFIGS_Interagency_Perimeters_Current/FeatureServer/0/query")
+
+
+def arcgis(url, **params):
+    q = {"where": "1=1", "outFields": "*", "f": "geojson"}
+    q.update(params)
+    data = http_json(url + ("" if url.endswith("query") else "/query") + "?" + urlencode(q), timeout=60)
+    if not data or "features" not in data:
+        raise RuntimeError(f"bad ArcGIS reply from {url}")
+    return data["features"]
+
+
+RISK_COLORS = {"low": "#ffd400", "medium": "#ff8c00", "high": "#ff1e1e"}
+
+
+def build_nhc_outlook():
+    feats = []
+    for layer, kind in ((3, "area"), (398, "motion"), (2, "point")):
+        for f in arcgis(NHC_MS + str(layer)):
+            p = f.get("properties", {})
+            risk = str(p.get("risk7day") or p.get("risk2day") or "").lower()
+            color = RISK_COLORS.get(risk, "#ffd400")
+            body = lines(
+                f"Basin {p.get('basin', '')}",
+                f"2-day formation chance {p.get('prob2day', '')} ({p.get('risk2day', '')})" if p.get("prob2day") else "",
+                f"7-day formation chance {p.get('prob7day', '')} ({p.get('risk7day', '')})" if p.get("prob7day") else "",
+                f"Issued {fmt_utc(from_epoch_ms(p.get('idp_filedate')))}" if p.get("idp_filedate") else "",
+            )
+            feats.append(feature(round_geom(f.get("geometry")), kind=kind,
+                                 _title="NHC tropical weather outlook", _body=body, _color=color,
+                                 _label=str(p.get("prob7day") or "")))
+    return _geojson_out(fc(feats))
+
+
+GAUGE_COLORS = {"action": "#ffe600", "minor": "#ff9900", "moderate": "#ff0000", "major": "#cc33ff"}
+GAUGE_RANK = {"action": 1, "minor": 2, "moderate": 3, "major": 4}
+
+
+def build_rivers():
+    feats = []
+    flist = arcgis(RIV_MS, where="status IN ('action','minor','moderate','major')",
+                   outFields="gaugelid,status,location,waterbody,state,obstime,observed,units,"
+                             "action,flood,moderate,major,url,wfo")
+    for f in flist:
+        p = f.get("properties", {})
+        st = (p.get("status") or "").lower()
+        u = p.get("units") or "ft"
+        stages = ", ".join(f"{k} {p.get(k)}" for k in ("action", "flood", "moderate", "major")
+                           if p.get(k) not in (None, "", "-999"))
+        body = lines(
+            f"{p.get('waterbody', '')} · {p.get('location', '')}, {p.get('state', '')}",
+            f"Observed {p.get('observed')} {u} at {p.get('obstime')} UTC",
+            f"Status: {'Action stage' if st == 'action' else st.capitalize() + ' flooding'}",
+            f"Stages ({u}): {stages}" if stages else "",
+            f"WFO {str(p.get('wfo', '')).upper()}",
+            p.get("url", ""),
+        )
+        feats.append(feature(round_geom(f.get("geometry")), _title=f"River gauge {p.get('gaugelid', '')}",
+                             _body=body, _color=GAUGE_COLORS.get(st, "#ffe600"),
+                             _label=p.get("gaugelid", ""), rank=GAUGE_RANK.get(st, 0)))
+    feats.sort(key=lambda f: f["properties"]["rank"])
+    return _geojson_out(fc(feats))
+
+
+def build_fire_perims():
+    feats = []
+    flist = arcgis(WFIGS, outFields="poly_IncidentName,attr_IncidentSize,poly_GISAcres,attr_PercentContained,"
+                                    "poly_DateCurrent,attr_FireDiscoveryDateTime,attr_IncidentTypeCategory,"
+                                    "attr_POOState,attr_FireCause",
+                   geometryPrecision=4, maxAllowableOffset=0.001)
+    for f in flist:
+        p = f.get("properties", {})
+        acres = p.get("attr_IncidentSize") or p.get("poly_GISAcres")
+        cont = p.get("attr_PercentContained")
+        name = (p.get("poly_IncidentName") or "Fire").strip()
+        rx = p.get("attr_IncidentTypeCategory") == "RX"
+        body = lines(
+            f"{acres:,.0f} acres" if isinstance(acres, (int, float)) else "",
+            f"{cont:.0f}% contained" if isinstance(cont, (int, float)) else "Containment not reported",
+            f"Discovered {fmt_utc(from_epoch_ms(p.get('attr_FireDiscoveryDateTime')))}" if p.get("attr_FireDiscoveryDateTime") else "",
+            f"Perimeter updated {fmt_utc(from_epoch_ms(p.get('poly_DateCurrent')))}" if p.get("poly_DateCurrent") else "",
+            f"Cause: {p.get('attr_FireCause')}" if p.get("attr_FireCause") else "",
+            f"State: {str(p.get('attr_POOState') or '').replace('US-', '')}" if p.get("attr_POOState") else "",
+            "Prescribed burn" if rx else "",
+            "Source: NIFC WFIGS",
+        )
+        feats.append(feature(f.get("geometry"), _title=f"{name} {'Rx burn' if rx else 'Fire'}",
+                             _body=body, _color="#ff5a1f", _label=name,
+                             contained=float(cont) if isinstance(cont, (int, float)) else -1.0))
+    return _geojson_out(fc(feats))
+
+
+FIRMS = "https://firms.modaps.eosdis.nasa.gov/data/active_fire/"
+FIRMS_FILES = (
+    ("noaa-20-viirs-c2/csv/J1_VIIRS_C2_USA_contiguous_and_Hawaii_24h.csv", "NOAA-20 VIIRS"),
+    ("noaa-21-viirs-c2/csv/J2_VIIRS_C2_USA_contiguous_and_Hawaii_24h.csv", "NOAA-21 VIIRS"),
+    ("suomi-npp-viirs-c2/csv/SUOMI_VIIRS_C2_USA_contiguous_and_Hawaii_24h.csv", "S-NPP VIIRS"),
+)
+
+
+def build_hotspots():
+    feats = []
+    now = datetime.now(timezone.utc)
+    ok = 0
+    for path, sat in FIRMS_FILES:
+        try:
+            text = http_get(FIRMS + path, timeout=60).decode("utf-8", "replace")
+        except Exception as e:  # noqa: BLE001
+            log.warning("FIRMS %s failed: %s", sat, e)
+            continue
+        ok += 1
+        for r in csv.DictReader(io.StringIO(text)):
+            try:
+                lat, lon = float(r["latitude"]), float(r["longitude"])
+                t = datetime.strptime(r["acq_date"] + r["acq_time"].zfill(4), "%Y-%m-%d%H%M").replace(tzinfo=timezone.utc)
+            except (KeyError, ValueError):
+                continue
+            frp = float(r.get("frp") or 0)
+            conf = {"l": "low", "n": "nominal", "h": "high"}.get(str(r.get("confidence", "")).lower(), r.get("confidence", ""))
+            age_h = round((now - t).total_seconds() / 3600.0, 1)
+            if age_h > 48:
+                continue
+            feats.append(feature({"type": "Point", "coordinates": [round(lon, 4), round(lat, 4)]},
+                                 _title="Satellite fire detection",
+                                 _body=lines(f"{sat} · {fmt_utc(t)} ({age_h:g} h ago)",
+                                             f"Fire radiative power {frp:.1f} MW",
+                                             f"Confidence {conf}",
+                                             f"Day/night: {'day' if r.get('daynight') == 'D' else 'night'}",
+                                             "Source: NASA FIRMS"),
+                                 _color="#ff3b1f", frp=frp, age=age_h))
+    if ok == 0:
+        raise RuntimeError("no FIRMS file could be read")
+    return _geojson_out(fc(feats))
+
+
+JOBS = [
+    ("nhc_outlook", 900, build_nhc_outlook),
+    ("rivers", 900, build_rivers),
+    ("fire_perims", 900, build_fire_perims),
+    ("fire_hotspots", 1800, build_hotspots),
+]
