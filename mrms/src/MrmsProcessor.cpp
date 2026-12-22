@@ -1980,9 +1980,111 @@ void assignFirstLevelAboveGround(const std::vector<int16_t>& terrainM,
             "m lowest-level-above-ground " + info);
 }
 
+// Lead time in minutes of one wrfsubhf inventory entry ("anl" = 0,
+// "15 min fcst", "1 hour fcst"); -1 when the entry carries no plain lead.
+int hrrrInventoryLeadMinutes(const std::string& field) {
+    if (field == "anl") return 0;
+    int value = 0;
+    char unit[16] = {0};
+    if (std::sscanf(field.c_str(), "%d %15s fcst", &value, unit) != 2) return -1;
+    const std::string u(unit);
+    if (u == "min") return value;
+    if (u == "hour") return value * 60;
+    return -1;
+}
+
+// The same surface fields the NOMADS subset filter returns (CRAIN, CSNOW,
+// CFRZR, CICEP, 2 m TMP/DPT and surface HGT), read from the NOAA HRRR bucket
+// with .idx byte ranges. Only the 15-minute step nearest the MRMS time is
+// transferred, so a fetch is a few MB. NOMADS's filter CGI is slow and is
+// rate-limited per address; without this fallback a NOMADS stall silently
+// dropped HRRR, its profile gate and its terrain from the precip type.
+bool fetchHrrrSurfaceFromS3(const std::string& date, int cycleHour,
+                            int fileIndex, int stepMinutes, std::string& out) {
+    std::ostringstream key;
+    key << "hrrr." << date << "/conus/hrrr.t" << std::setfill('0')
+        << std::setw(2) << cycleHour << "z.wrfsubhf" << std::setw(2)
+        << fileIndex << ".grib2";
+    std::string inventory;
+    if (!getHrrrObject(key.str() + ".idx", inventory)) return false;
+
+    struct Entry {
+        size_t start = 0;
+        size_t end = 0;
+        int lead = -1;
+        bool wanted = false;
+    };
+    std::vector<Entry> entries;
+    std::vector<size_t> starts;
+    std::istringstream stream(inventory);
+    std::string line;
+    while (std::getline(stream, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+            line.pop_back();
+        }
+        if (line.empty()) continue;
+        std::vector<std::string> fields;
+        std::istringstream fieldStream(line);
+        std::string field;
+        while (std::getline(fieldStream, field, ':')) fields.push_back(field);
+        if (fields.size() < 6) continue;
+        Entry entry;
+        try {
+            entry.start = std::stoull(fields[1]);
+        } catch (...) {
+            continue;
+        }
+        const std::string& var = fields[3];
+        const std::string& level = fields[4];
+        entry.wanted =
+            ((var == "CRAIN" || var == "CSNOW" || var == "CFRZR" ||
+              var == "CICEP" || var == "HGT") && level == "surface") ||
+            ((var == "TMP" || var == "DPT") && level == "2 m above ground");
+        entry.lead = hrrrInventoryLeadMinutes(fields[5]);
+        entries.push_back(entry);
+    }
+    for (size_t i = 0; i + 1 < entries.size(); ++i) {
+        entries[i].end = entries[i + 1].start > entries[i].start
+                             ? entries[i + 1].start - 1
+                             : 0;
+    }
+    int bestLead = -1;
+    for (const Entry& entry : entries) {
+        if (!entry.wanted || entry.lead < 0 || entry.end == 0) continue;
+        if (bestLead < 0 ||
+            std::abs(entry.lead - stepMinutes) < std::abs(bestLead - stepMinutes)) {
+            bestLead = entry.lead;
+        }
+    }
+    if (bestLead < 0) return false;
+
+    std::string payload;
+    size_t parts = 0;
+    for (const Entry& entry : entries) {
+        if (!entry.wanted || entry.end == 0) continue;
+        // Surface height is static; take it from whichever step carries it.
+        if (entry.lead != bestLead) continue;
+        sci::aws::GetOptions options;
+        options.range = std::make_pair(static_cast<std::uint64_t>(entry.start),
+                                       static_cast<std::uint64_t>(entry.end));
+        std::string part;
+        if (!getHrrrObject(key.str(), part, options)) return false;
+        payload.append(part);
+        ++parts;
+    }
+    if (parts < 7) return false;  // 4 categorical + TMP + DPT + HGT
+    logInfo("HRRR surface fields from " +
+            sci::aws::s3_uri(sci::aws::kHrrrBucket, key.str()) +
+            " lead-min=" + std::to_string(bestLead) +
+            " bytes=" + std::to_string(payload.size()));
+    out = std::move(payload);
+    return true;
+}
+
 // Real HRRR cycles lag the observation hour. Try the previous cycle first,
-// then the current one, then two hours back. The NOMADS subset keeps the
-// transfer small enough for the normal two-minute MRMS cadence.
+// then the current one, then two hours back. Each try reads the surface
+// fields from the HRRR bucket by byte range, then from the NOMADS subset
+// filter; either transfer is small enough for the two-minute MRMS cadence.
 bool fetchHrrrTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
                     bool enabled, HrrrTypes& out, HrrrProfile& profile) {
     if (!enabled || mrmsEnv("MRMS_SKIP_HRRR") != nullptr) return false;
@@ -2032,7 +2134,13 @@ bool fetchHrrrTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
                 << "&var_TMP=on&var_DPT=on&var_HGT=on"
                 << "&subregion=&leftlon=-131&rightlon=-59&toplat=56&bottomlat=18"
                 << "&dir=/hrrr." << dateBuf << "/conus";
-            if (!downloadUrl(url.str(), grib)) continue;
+            // The bucket is fast and not rate-limited; NOMADS stays the
+            // fallback for the few minutes before a cycle reaches it.
+            if (!fetchHrrrSurfaceFromS3(dateBuf, cycleTm.tm_hour, fileIndex,
+                                        stepMinutes, grib) &&
+                !downloadUrl(url.str(), grib)) {
+                continue;
+            }
             cachedKey = keyBuf;
             cachedGrib = grib;
         }

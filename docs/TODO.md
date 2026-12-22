@@ -51,8 +51,9 @@ behaviour or interface:
 - `sci_l3` bundles the SQS client with the RDA reader/writer. MRMS now uses
   `sci_aws` directly, so the AWS SDK is a hard dependency anyway, but the RDA
   format code would still be cleaner as its own small library.
-- MRMS still uses curl for the HRRR surface subset (NOMADS `filter_hrrr_sub`
-  has no S3 equivalent), METARs and the NCEP/NOMADS fallbacks.
+- MRMS still uses curl for METARs and the NCEP/NOMADS fallbacks (the HRRR
+  surface fields now come from `noaa-hrrr-bdp-pds` by `.idx` byte range,
+  with NOMADS `filter_hrrr_sub` only as the fallback).
 - `stratoform-l3` renders its terminal UI every 500 ms even when stdout is
   not a terminal (journald); Level II already checks `isatty`.
 - `stratoform-l3`'s `main.cpp` defines its signal handler inside
