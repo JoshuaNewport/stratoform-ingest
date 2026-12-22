@@ -660,11 +660,10 @@ const std::vector<ProductSpec>& gfsProducts() {
         {"rh20", 3602, {{"RH", "20 mb"}}, Combine::None, 1.0, 0.0, 0.0f, 100.0f, -1e9},
         {"wind20", 3603, {{"UGRD", "20 mb"}, {"VGRD", "20 mb"}}, Combine::Hypot, kKnots, 0.0, 0.0f, 300.0f, -1e9},
         {"wdir20", 3604, {{"UGRD", "20 mb"}, {"VGRD", "20 mb"}}, Combine::Wdir, 1.0, 0.0, 0.0f, 360.0f, -1e9},
+        // No wind at 10 mb: "wind10"/"wdir10" are the 10 m wind above.
         {"t10", 3610, {{"TMP", "10 mb"}}, Combine::None, 1.0, -273.15, -110.0f, 60.0f, -1e9},
         {"td10", 3611, {{"DPT", "10 mb"}}, Combine::None, 1.0, -273.15, -140.0f, 40.0f, -1e9},
         {"rh10", 3612, {{"RH", "10 mb"}}, Combine::None, 1.0, 0.0, 0.0f, 100.0f, -1e9},
-        {"wind10", 3613, {{"UGRD", "10 mb"}, {"VGRD", "10 mb"}}, Combine::Hypot, kKnots, 0.0, 0.0f, 300.0f, -1e9},
-        {"wdir10", 3614, {{"UGRD", "10 mb"}, {"VGRD", "10 mb"}}, Combine::Wdir, 1.0, 0.0, 0.0f, 360.0f, -1e9},
         // 500 mb absolute vorticity, 1/s -> 10^-5 /s
         {"vort500", 3133, {{"ABSV", "500 mb"}}, Combine::None, 1.0e5, 0.0, -40.0f, 80.0f, -1e9},
         {"frzlvl", 3134, {{"HGT", "0C isotherm"}}, Combine::None, kKft, 0.0, 0.0f, 25.0f, -1e9},
@@ -2102,10 +2101,34 @@ void modelLoop(const ModelDef& m, const Options& o) {
     }
 }
 
+// A product id names its directory and index rows, so two entries with one
+// id would overwrite each other's frames every hour (as GFS 10 m and 10 mb
+// wind once did). Checked at startup.
+bool productIdsUnique(const ModelDef& m) {
+    std::set<std::string> ids;
+    std::set<int16_t> codes;
+    bool ok = true;
+    for (const auto& p : *m.products) {
+        if (!ids.insert(p.id).second) {
+            logError(std::string(m.station) + ": product id " + p.id + " is listed twice");
+            ok = false;
+        }
+        if (!codes.insert(p.code).second) {
+            logError(std::string(m.station) + ": product code " + std::to_string(p.code) + " is listed twice");
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 }  // namespace
 
 int run(int argc, char** argv) {
     Options options;
+    bool tablesOk = true;
+    for (const ModelDef* m : {&hrrrModel(), &gfsModel(), &rrfsModel(), &gefsMeanModel()})
+        tablesOk = productIdsUnique(*m) && tablesOk;
+    if (!tablesOk) return 1;
     if (!parseOptions(argc, argv, options)) {
         return argc > 1 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0) ? 0 : 1;
     }
