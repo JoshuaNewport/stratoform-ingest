@@ -9,6 +9,7 @@
 #include "sci/mrms/MrmsProcessor.h"
 #include "sci/core/AtomicFile.h"
 #include "sci/core/DataRoot.h"
+#include "sci/core/Retention.h"
 #include "sci/core/Env.h"
 #include "sci/l3/RdaReader.h"
 #include "sci/l3/RdaWriter.h"
@@ -189,7 +190,10 @@ struct Options {
     bool once = false;
     bool validate = false;
     int intervalSeconds = 120;
-    int maxFrames = 180;
+    // Newest frames kept per product (the client reads at most
+    // sci::core::kClientFrameLimit) and the oldest frame age kept.
+    int maxFrames = sci::core::kClientFrameLimit;
+    int maxAgeHours = sci::core::max_frame_age_hours();
     double centerLat = 39.5;
     double centerLon = -98.5;
 
@@ -395,7 +399,9 @@ void printUsage(const char* program) {
         << "  --once                Run one fetch/process cycle and exit\n"
         << "  --interval N          Seconds between cycles when not --once (default: 120)\n"
         << "  --validate            Read back each RDA file and report metadata/coverage\n"
-        << "  --max-frames N        MRMS frames to retain per product (default: 180)\n"
+        << "  --max-frames N        Frames kept per product (default: 90, what the app reads)\n"
+        << "  --max-age-hours N     Frames older than this are deleted (default: 24 or\n"
+        << "                        SC_MAX_FRAME_AGE_HOURS; 0 = count limit only)\n"
         << "  --grid-step-deg DEG   Cartesian grid spacing (default: 0.02)\n"
         << "  --polar               Use polar RDA output instead of Cartesian\n"
         << "  --no-hrrr             Disable the real HRRR categorical overlay extension\n"
@@ -460,6 +466,13 @@ bool parseOptions(int argc, char** argv, Options& options) {
             if (!next("--max-frames", value)) return false;
             if (!parseIntArg(value, options.maxFrames) || options.maxFrames < 1) {
                 logError("--max-frames must be a positive integer");
+                return false;
+            }
+        } else if (arg == "--max-age-hours") {
+            std::string value;
+            if (!next("--max-age-hours", value)) return false;
+            if (!parseIntArg(value, options.maxAgeHours) || options.maxAgeHours < 0) {
+                logError("--max-age-hours must be an integer >= 0");
                 return false;
             }
         } else if (arg == "--grid-step-deg") {
@@ -4379,53 +4392,47 @@ bool insertIndexRow(sqlite3* db, const ProductSpec& spec, const std::string& tim
     return true;
 }
 
-bool cleanupMrms(const Options& options, sqlite3* db) {
-    size_t removed = 0;
-    for (const ProductSpec* spec :
-         {&kReflectivitySpec, &kPrecipSpec, &kPrecipFullSpec}) {
-        sqlite3_stmt* stmt = nullptr;
-        const char* sql =
-            "SELECT timestamp FROM frames "
-            "WHERE station = ? AND product_name = ? "
-            "ORDER BY timestamp DESC LIMIT -1 OFFSET ?;";
-        if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-            logError("Failed to prepare MRMS cleanup query: " + std::string(sqlite3_errmsg(db)));
-            return false;
-        }
-        sqlite3_bind_text(stmt, 1, kStation, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, spec->id, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(stmt, 3, options.maxFrames);
+// Drops a product's frames beyond the newest `keep` and any older than
+// options.maxAgeHours, from disk and the index. Returns frames removed.
+size_t pruneProduct(const Options& options, sqlite3* db, const char* product, int keep) {
+    const std::string cutoff = sci::core::age_cutoff_stamp(options.maxAgeHours);
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT DISTINCT timestamp FROM frames WHERE station = ? AND product_name = ? "
+        "ORDER BY timestamp DESC;";
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        logError("Failed to prepare MRMS cleanup query: " + std::string(sqlite3_errmsg(db)));
+        return 0;
+    }
+    sqlite3_bind_text(stmt, 1, kStation, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, product, -1, SQLITE_TRANSIENT);
+    std::vector<std::string> stale;
+    int index = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char* text = sqlite3_column_text(stmt, 0);
+        if (!text) continue;
+        const std::string ts(reinterpret_cast<const char*>(text));
+        if (index++ >= keep || (!cutoff.empty() && ts < cutoff)) stale.push_back(ts);
+    }
+    sqlite3_finalize(stmt);
 
-        std::vector<std::string> stale;
-        while (sqlite3_step(stmt) == SQLITE_ROW) {
-            const unsigned char* text = sqlite3_column_text(stmt, 0);
-            if (text) stale.emplace_back(reinterpret_cast<const char*>(text));
-        }
-        sqlite3_finalize(stmt);
-
-        for (const auto& timestamp : stale) {
-            const fs::path dir = options.dataDir / kStation / "mrms" / spec->id / timestamp;
-            std::error_code ec;
-            fs::remove_all(dir, ec);
-            if (ec) logError("Cleanup failed for " + dir.string() + ": " + ec.message());
-
-            sqlite3_stmt* del = nullptr;
-            const char* deleteSql =
-                "DELETE FROM frames WHERE station = ? AND product_name = ? AND timestamp = ?;";
-            if (sqlite3_prepare_v2(db, deleteSql, -1, &del, nullptr) == SQLITE_OK) {
-                sqlite3_bind_text(del, 1, kStation, -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(del, 2, spec->id, -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(del, 3, timestamp.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_step(del);
-                sqlite3_finalize(del);
-                ++removed;
-            }
+    for (const auto& timestamp : stale) {
+        const fs::path dir = options.dataDir / kStation / "mrms" / product / timestamp;
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        if (ec) logError("Cleanup failed for " + dir.string() + ": " + ec.message());
+        sqlite3_stmt* del = nullptr;
+        const char* deleteSql =
+            "DELETE FROM frames WHERE station = ? AND product_name = ? AND timestamp = ?;";
+        if (sqlite3_prepare_v2(db, deleteSql, -1, &del, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(del, 1, kStation, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(del, 2, product, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(del, 3, timestamp.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(del);
+            sqlite3_finalize(del);
         }
     }
-    if (removed > 0) {
-        logInfo("Cleaned " + std::to_string(removed) + " stale MRMS frame(s)");
-    }
-    return true;
+    return stale.size();
 }
 
 bool validateRda(const fs::path& path, const ProductSpec& spec,
@@ -4766,6 +4773,229 @@ void writeSteeringWind(const Options& options,
             std::to_string(wind.nlon) + "x" + std::to_string(wind.nlat));
 }
 
+// ---------------------------------------------------------------------------
+// MRMS analysis products: hail (MESH), rotation tracks, echo tops and QPE.
+// Each is the newest grid of its MRMS product, kept on the native grid's
+// 0.02-degree Cartesian output like reflectivity, and published as its own
+// MRMS product (MRMS/<id>/<timestamp>/0.0.RDA, one row in index.db). A grid
+// is downloaded only when the bucket has a newer one than the last frame.
+// Values are stored 16-bit in display units (inches, kft, 10^-3 s^-1); cells
+// below `minValue` (and MRMS's "no coverage"/"none" flags) are left empty.
+// Downsampling keeps the largest native value of each output cell so thin
+// hail and rotation swaths survive.
+
+struct AnalysisSpec {
+    ProductSpec spec;
+    double scale;       // native unit -> stored unit
+    double minValue;    // in stored units
+    int maxFrames;      // frames kept
+};
+
+const AnalysisSpec kAnalysisSpecs[] = {
+    {{"mrms_mesh", "https://mrms.ncep.noaa.gov/2D/MESH/MRMS_MESH.latest.grib2.gz",
+      "MESH_00.50", "MESH_00.50", "mrms_mesh", 2001, 0.0f, 6.0f}, 1.0 / 25.4, 0.10, 90},
+    {{"mrms_mesh_60", "https://mrms.ncep.noaa.gov/2D/MESH_Max_60min/MRMS_MESH_Max_60min.latest.grib2.gz",
+      "MESH_Max_60min_00.50", "MESH_Max_60min_00.50", "mrms_mesh_60", 2002, 0.0f, 6.0f}, 1.0 / 25.4, 0.10, 90},
+    {{"mrms_mesh_1440", "https://mrms.ncep.noaa.gov/2D/MESH_Max_1440min/MRMS_MESH_Max_1440min.latest.grib2.gz",
+      "MESH_Max_1440min_00.50", "MESH_Max_1440min_00.50", "mrms_mesh_1440", 2003, 0.0f, 6.0f}, 1.0 / 25.4, 0.10, 24},
+    {{"mrms_rot_low_60", "https://mrms.ncep.noaa.gov/2D/RotationTrack60min/MRMS_RotationTrack60min.latest.grib2.gz",
+      "RotationTrack60min_00.50", "RotationTrack60min_00.50", "mrms_rot_low_60", 2004, 0.0f, 50.0f}, 1.0, 3.0, 90},
+    {{"mrms_rot_mid_60", "https://mrms.ncep.noaa.gov/2D/RotationTrackML60min/MRMS_RotationTrackML60min.latest.grib2.gz",
+      "RotationTrackML60min_00.50", "RotationTrackML60min_00.50", "mrms_rot_mid_60", 2005, 0.0f, 50.0f}, 1.0, 3.0, 90},
+    {{"mrms_rot_low_1440", "https://mrms.ncep.noaa.gov/2D/RotationTrack1440min/MRMS_RotationTrack1440min.latest.grib2.gz",
+      "RotationTrack1440min_00.50", "RotationTrack1440min_00.50", "mrms_rot_low_1440", 2006, 0.0f, 50.0f}, 1.0, 3.0, 24},
+    {{"mrms_etop18", "https://mrms.ncep.noaa.gov/2D/EchoTop_18/MRMS_EchoTop_18.latest.grib2.gz",
+      "EchoTop_18_00.50", "EchoTop_18_00.50", "mrms_etop18", 2007, 0.0f, 80.0f}, 3.28084, 1.0, 90},
+    {{"mrms_etop50", "https://mrms.ncep.noaa.gov/2D/EchoTop_50/MRMS_EchoTop_50.latest.grib2.gz",
+      "EchoTop_50_00.50", "EchoTop_50_00.50", "mrms_etop50", 2008, 0.0f, 80.0f}, 3.28084, 1.0, 90},
+    {{"mrms_qpe_01h", "https://mrms.ncep.noaa.gov/2D/RadarOnly_QPE_01H/MRMS_RadarOnly_QPE_01H.latest.grib2.gz",
+      "RadarOnly_QPE_01H_00.00", "RadarOnly_QPE_01H_00.00", "mrms_qpe_01h", 2009, 0.0f, 15.0f}, 1.0 / 25.4, 0.01, 90},
+    {{"mrms_qpe_24h", "https://mrms.ncep.noaa.gov/2D/MultiSensor_QPE_24H_Pass2/MRMS_MultiSensor_QPE_24H_Pass2.latest.grib2.gz",
+      "MultiSensor_QPE_24H_Pass2_00.00", "MultiSensor_QPE_24H_Pass2_00.00", "mrms_qpe_24h", 2010, 0.0f, 40.0f}, 1.0 / 25.4, 0.01, 24},
+    {{"mrms_qpe_72h", "https://mrms.ncep.noaa.gov/2D/MultiSensor_QPE_72H_Pass2/MRMS_MultiSensor_QPE_72H_Pass2.latest.grib2.gz",
+      "MultiSensor_QPE_72H_Pass2_00.00", "MultiSensor_QPE_72H_Pass2_00.00", "mrms_qpe_72h", 2011, 0.0f, 60.0f}, 1.0 / 25.4, 0.01, 12},
+};
+
+// Timestamp (YYYYMMDD_HHMMSS) of an MRMS bucket key
+// CONUS/<product>/<YYYYMMDD>/MRMS_<product>_<YYYYMMDD-HHMMSS>.grib2.gz.
+std::string timestampOfKey(const std::string& key) {
+    const size_t end = key.rfind(".grib2.gz");
+    if (end == std::string::npos || end < 15) return {};
+    std::string ts = key.substr(end - 15, 15);
+    if (ts[8] != '-') return {};
+    ts[8] = '_';
+    return ts;
+}
+
+std::string newestIndexedTimestamp(sqlite3* db, const char* product) {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT MAX(timestamp) FROM frames WHERE station = ? AND product_name = ?;";
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return {};
+    sqlite3_bind_text(stmt, 1, kStation, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, product, -1, SQLITE_TRANSIENT);
+    std::string out;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char* text = sqlite3_column_text(stmt, 0);
+        if (text) out = reinterpret_cast<const char*>(text);
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+// Newest grid of an analysis product, unless the index already has it.
+// Returns false on failure; `fresh` is false when nothing newer exists.
+bool fetchAnalysisProduct(const AnalysisSpec& a, const std::string& newest,
+                          GribData& data, bool& fresh) {
+    fresh = false;
+    std::string grib;
+    bool fromS3 = false;
+    if (Aws::S3::S3Client* s3 = noaaS3()) {
+        std::string key;
+        if (latestMrmsKey(*s3, a.spec.s3Product, key)) {
+            const std::string ts = timestampOfKey(key);
+            if (!ts.empty() && !newest.empty() && ts <= newest) return true;
+            std::string compressed;
+            std::string error;
+            if (sci::aws::get_object(*s3, sci::aws::kMrmsBucket, key, compressed, &error) &&
+                inflateGzip(compressed, grib, false)) {
+                fromS3 = true;
+            } else {
+                logInfo("MRMS " + key + " download failed (" + error + "); using NCEP");
+            }
+        }
+    }
+    if (!fromS3 && !fetchCompressedUrl(a.spec.url, grib)) return false;
+    if (!decodeGrib(grib, data)) return false;
+    if (!newest.empty() && data.timestamp <= newest) return true;
+    fresh = true;
+    return true;
+}
+
+ModelFrame downsampleAnalysis(const GribData& data, const Options& options,
+                              const AnalysisSpec& a, uint32_t& validCount) {
+    const OutputGrid grid = outputGridFor(data, options.gridStepDeg);
+    ModelFrame frame;
+    frame.station_id = kStation;
+    frame.product_code = a.spec.productCode;
+    frame.product_name = a.spec.metadataProduct;
+    frame.timestamp = data.timestamp;
+    frame.center_lat = static_cast<float>(options.centerLat);
+    frame.center_lon = static_cast<float>(options.centerLon);
+    frame.nlat = grid.nlat;
+    frame.nlon = grid.nlon;
+    frame.lat_spacing = static_cast<float>(grid.stepDeg);
+    frame.lon_spacing = static_cast<float>(grid.stepDeg);
+    frame.lat_max = static_cast<float>(grid.latMax);
+    frame.lat_min = static_cast<float>(grid.latMax -
+                                      (static_cast<double>(grid.nlat) - 1.0) * grid.stepDeg);
+    frame.lon_min = static_cast<float>(normalizeLon(grid.lonWest));
+    frame.lon_max = static_cast<float>(normalizeLon(
+        grid.lonWest + (static_cast<double>(grid.nlon) - 1.0) * grid.stepDeg));
+    frame.level_mb = 0.0f;
+    // RdaWriter widens 16-bit values <= 255 as if they were 8-bit (x257), so
+    // the stored levels run 256..65535 with qmin/qmax stretched to match:
+    // value = qmin + raw / 65535 * (qmax - qmin) still holds.
+    const double qspan = (static_cast<double>(a.spec.qmax) - a.spec.qmin) * 65535.0 / (65535.0 - 256.0);
+    frame.qmin = static_cast<float>(a.spec.qmin - 256.0 / 65535.0 * qspan);
+    frame.qmax = static_cast<float>(frame.qmin + qspan);
+    frame.storage_bits = 16;
+
+    const uint32_t total = static_cast<uint32_t>(grid.nlat) * static_cast<uint32_t>(grid.nlon);
+    frame.data.assign(total, 1);
+    validCount = 0;
+    if (total == 0) return frame;
+    const long block = data.grid.di > 0.0
+        ? std::max(1L, static_cast<long>(std::lround(options.gridStepDeg / data.grid.di)))
+        : 1L;
+    const double range = static_cast<double>(a.spec.qmax - a.spec.qmin);
+
+    for (uint32_t row = 0; row < grid.nlat; ++row) {
+        const long srcRow0 = static_cast<long>(
+            std::lround(static_cast<double>(row) * grid.stepDeg / data.grid.dj));
+        for (uint32_t col = 0; col < grid.nlon; ++col) {
+            const long srcCol0 = static_cast<long>(
+                std::lround(static_cast<double>(col) * grid.stepDeg / data.grid.di));
+            double best = -1.0;
+            for (long dr = 0; dr < block; ++dr) {
+                const long r = srcRow0 + dr;
+                if (r < 0 || r >= data.grid.nj) continue;
+                for (long dc = 0; dc < block; ++dc) {
+                    const long c = srcCol0 + dc;
+                    if (c < 0 || c >= data.grid.ni) continue;
+                    const double v = data.values[static_cast<size_t>(r) *
+                                                     static_cast<size_t>(data.grid.ni) +
+                                                 static_cast<size_t>(c)];
+                    // -999/-3 no coverage, -1/0 none
+                    if (v > 0.0 && v < 1.0e6 && v > best) best = v;
+                }
+            }
+            if (best <= 0.0) continue;
+            const double value = best * a.scale;
+            if (value < a.minValue) continue;
+            const double t = (value - a.spec.qmin) / range;
+            const long raw = std::clamp(256L + std::lround(t * (65535.0 - 256.0)), 256L, 65535L);
+            frame.data[static_cast<size_t>(row) * grid.nlon + col] = static_cast<uint16_t>(raw);
+            ++validCount;
+        }
+    }
+    return frame;
+}
+
+// Retention for every product this daemon writes, run after each cycle
+// whether or not the cycle succeeded: count and age limits through the index,
+// then a sweep for frame directories older than the age limit that the index
+// no longer knows (crash leftovers, products no longer written).
+void cleanupMrms(const Options& options, sqlite3* db) {
+    size_t removed = 0;
+    for (const ProductSpec* spec : {&kReflectivitySpec, &kPrecipSpec, &kPrecipFullSpec})
+        removed += pruneProduct(options, db, spec->id, options.maxFrames);
+    for (const AnalysisSpec& a : kAnalysisSpecs)
+        removed += pruneProduct(options, db, a.spec.id, std::min(a.maxFrames, options.maxFrames));
+    const auto swept = sci::core::prune_stamp_dirs(options.dataDir / kStation / "mrms",
+                                                   sci::core::age_cutoff_stamp(options.maxAgeHours), 2);
+    if (removed > 0 || swept.dirs > 0) {
+        logInfo("Cleaned " + std::to_string(removed) + " old MRMS frame(s)" +
+                (swept.dirs > 0 ? " and " + std::to_string(swept.dirs) + " unindexed frame dir(s)" : std::string()));
+    }
+}
+
+// One pass over the analysis products. A failing product is logged and the
+// others still run; it never fails the reflectivity cycle.
+void processAnalysisProducts(const Options& options, sqlite3* db) {
+    if (!options.useGrid) return;  // Cartesian output only
+    for (const AnalysisSpec& a : kAnalysisSpecs) {
+        const std::string newest = newestIndexedTimestamp(db, a.spec.id);
+        GribData data;
+        bool fresh = false;
+        if (!fetchAnalysisProduct(a, newest, data, fresh)) {
+            logError(std::string("MRMS ") + a.spec.id + " fetch failed");
+            continue;
+        }
+        if (!fresh) continue;
+
+        uint32_t validCount = 0;
+        ModelFrame frame = downsampleAnalysis(data, options, a, validCount);
+        const fs::path dir = options.dataDir / kStation / "mrms" / a.spec.id / data.timestamp;
+        if (!ensureDir(dir) || !ensureSymlink(options.dataDir, a.spec.id)) continue;
+        const fs::path finalPath = dir / "0.0.RDA";
+        const fs::path tempPath = dir / "0.0.RDA.tmp";
+        // An empty grid (no hail anywhere) is still a frame: it says "none".
+        if (!RdaWriter::Write(tempPath.string(), frame)) {
+            logError("RdaWriter failed for " + finalPath.string());
+            continue;
+        }
+        std::error_code ec;
+        fs::rename(tempPath, finalPath, ec);
+        if (ec) {
+            logError("Failed to publish " + finalPath.string() + ": " + ec.message());
+            continue;
+        }
+        if (!insertIndexRow(db, a.spec, data.timestamp)) continue;
+        logInfo(std::string("Wrote ") + a.spec.id + " " + data.timestamp +
+                " valid=" + std::to_string(validCount));
+    }
+}
+
 // `db` is an out-parameter: the connection opened here belongs to the caller,
 // which must close it after every cycle, whether the cycle succeeds or not.
 bool runCycle(const Options& options, sqlite3*& db) {
@@ -4839,7 +5069,8 @@ bool runCycle(const Options& options, sqlite3*& db) {
         }
     }
 
-    if (ok) cleanupMrms(options, db);
+    processAnalysisProducts(options, db);
+    cleanupMrms(options, db);
     return ok;
 }
 
@@ -4904,6 +5135,7 @@ int run(int argc, char** argv) {
             sci::core::data_dir_source(options.dataDirFromCli ? options.dataDir.string() : "") + ")" +
             " center=" + std::to_string(options.centerLat) + "," +
             std::to_string(options.centerLon) + geometryInfo +
+            " keep=" + std::to_string(options.maxFrames) + " frames/" + std::to_string(options.maxAgeHours) + "h" +
             " hrrr=" + (hrrrEffective ? "on" : "off") +
             " metar=" + (skipMetar ? "off" : "on") +
             " consensus-weights=mrms/" + std::to_string(kMrmsVoteWeight) +
