@@ -5,7 +5,8 @@ Unlike the other daemons it is Python (GDAL/OGR, numpy, netCDF4, shapely):
 the work is reading public feeds and shapefiles into GeoJSON.
 
 Gridded data is not here: MRMS hail, rotation, echo top and QPE grids are
-written by stratoform-mrms, and HRRR runs by stratoform-models, both as .RDA
+written by stratoform-mrms, and model runs (HRRR, GFS, RRFS, GEFS) by
+stratoform-models, both as .RDA
 frames like the radar daemons.
 
 ```bash

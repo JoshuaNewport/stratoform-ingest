@@ -1,15 +1,21 @@
 # StratoForm Ingest
 
-Ingest daemons and tools that turn NEXRAD Level II, NEXRAD Level III and
-MRMS data into the `.RDA` frames the StratoForm client reads. Three daemons
-share one CMake build, a core library and one AWS library: Level II and
-Level III read the public NEXRAD buckets, MRMS reads the public MRMS and HRRR
-buckets (with NCEP/NOMADS as fallback), and each writes its own data root.
+Ingest daemons and tools that turn NEXRAD Level II, NEXRAD Level III, MRMS
+and NWP model data into the `.RDA` frames the StratoForm client reads. The C++
+daemons share one CMake build, a core library and one AWS library: Level II
+and Level III read the public NEXRAD buckets, MRMS reads the public MRMS and
+HRRR buckets (with NCEP/NOMADS as fallback), and each writes its own data
+root. `stratoform-models` writes NWP model runs (HRRR, GFS, RRFS, GEFS) the
+same way: see [docs/models](./docs/models/README.md). `stratoform-feeds` (Python)
+keeps the client's extra vector map layers on disk: see
+[docs/feeds](./docs/feeds/README.md).
 
 ## Status
 
 - **Level III** (`stratoform-l3`) and **MRMS** (`stratoform-mrms`) are stable
   and have run for months of testing.
+- **Models** (`stratoform-models`) and **Feeds** (`stratoform-feeds`) are new
+  (December 2026).
 - **Level II** (`stratoform-l2`) is a **work in progress**: its output format,
   tilt naming and velocity dealiasing may still change. Do not use it in
   production yet.
@@ -30,10 +36,14 @@ stratoform-ingest/
 ├── level2/               libsci_l2     (sci::l2)    Level II parser, volumes, storage, S3 fetcher
 ├── level3/               libsci_l3     (sci::l3)    Level III parser, RDA I/O, storage, S3/SQS fetcher
 ├── mrms/                 libsci_mrms   (sci::mrms)  MRMS GRIB2 -> RDA (needs ecCodes)
+├── models/               libsci_models (sci::models) HRRR/GFS/RRFS/GEFS GRIB2 -> RDA (needs ecCodes)
+├── feeds/                stratoform_feeds (Python) extra vector layers
 ├── apps/
 │   ├── stratoform-l2/    Level II daemon
 │   ├── stratoform-l3/    Level III daemon
 │   ├── stratoform-mrms/  MRMS daemon
+│   ├── stratoform-models/ model run daemon
+│   ├── stratoform-feeds/ feeds daemon launcher
 │   └── tools/
 │       ├── l2-convert/   offline Level II -> RDA
 │       └── l3-convert/   offline Level III -> RDA
@@ -76,10 +86,10 @@ Level III RDA writer internally.
 ```bash
 cmake --preset release
 cmake --build --preset release
-ls build/release/bin    # stratoform-l2 stratoform-l3 stratoform-mrms l2-convert l3-convert
+ls build/release/bin    # stratoform-l2 stratoform-l3 stratoform-mrms stratoform-models stratoform-feeds l2-convert l3-convert
 ```
 
-Each daemon writes to its own directory, `$SC_DATA_ROOT/<l2|l3|mrms>`
+Each daemon writes to its own directory, `$SC_DATA_ROOT/<l2|l3|mrms|models|feeds>`
 (`SC_DATA_ROOT` defaults to `/srv/stratoform/data`), marks it with a
 `.owner` file and refuses to start on a directory owned by another daemon.
 

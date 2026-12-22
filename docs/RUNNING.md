@@ -5,10 +5,12 @@
 | `stratoform-l2` | Level II daemon: polls `unidata-nexrad-level2`, writes tilt and volumetric `.RDA` |
 | `stratoform-l3` | Level III daemon: polls `unidata-nexrad-level3` (S3 listing or SQS), writes `.RDA` |
 | `stratoform-mrms` | MRMS daemon: reads MRMS GRIB2 from `noaa-mrms-pds` (+ HRRR/METAR for precip type), writes the `MRMS` pseudo-station |
+| `stratoform-models` | Model daemon: reads HRRR, GFS, RRFS and GEFS fields by byte range from the NOAA Open Data buckets (NOMADS fallback), writes the `HRRR`, `GFS`, `RRFS` and `GEFS` pseudo-stations, one `.RDA` per product, run and forecast hour |
+| `stratoform-feeds` | Extra vector map layers (Python), see [feeds/README.md](./feeds/README.md) |
 | `l2-convert` | Convert one Level II volume to `.RDA` (same writer as `stratoform-l2`) |
 | `l3-convert` | Convert Level III files to `.RDA` under an output directory |
 
-After a build all five are in `build/<preset>/bin/`, for example
+After a build all of them are in `build/<preset>/bin/`, for example
 `build/release/bin/stratoform-l2`; after `cmake --install` they are in
 `<prefix>/bin/`.
 
@@ -25,6 +27,8 @@ Each daemon owns one directory and nothing else:
 | `stratoform-l2` | `$SC_DATA_ROOT/l2` | `--data-dir` |
 | `stratoform-l3` | `$SC_DATA_ROOT/l3` | `--data-dir` |
 | `stratoform-mrms` | `$SC_DATA_ROOT/mrms` | `--data-dir` |
+| `stratoform-models` | `$SC_DATA_ROOT/models` | `--data-dir` |
+| `stratoform-feeds` | `$SC_DATA_ROOT/feeds` | `--data-dir` |
 
 Without `SC_DATA_ROOT` the root is `/srv/stratoform/data` when you can
 write it, otherwise `~/.local/share/stratoform-ingest`; the startup log says which
@@ -44,6 +48,27 @@ On start a daemon writes
 an error if the directory is owned by another daemon, lies inside another
 daemon's directory, or contains one (searched two levels deep). Cleanup only
 ever walks the daemon's own directory.
+
+## How long data is kept
+
+The app never reads more than 90 frames of one product (the data server's
+`MAX_INDEX_LIMIT`), and its loops cover hours. So every daemon keeps, per
+station and product, the **newest 90 frames and nothing older than 24 hours**
+(`sci/core/Retention.h`), and deletes the rest from disk and from its
+`index.db`:
+
+| Daemon | Count | Age | Also removed |
+| --- | --- | --- | --- |
+| `stratoform-l2` | `max_frames_per_station` (default 30, at most 90) | `max_frame_age_hours` | empty product and station folders |
+| `stratoform-l3` | `max_frames_per_station` (default 90, at most 90) | `max_frame_age_hours` | frame folders the index no longer lists, e.g. stations no longer monitored |
+| `stratoform-mrms` | `--max-frames` (default 90), fewer for slow products | `--max-age-hours` | frame folders the index no longer lists |
+| `stratoform-models` | HRRR: `--keep-runs` (default 3 runs) plus the newest 00/06/12/18z 48 h run; GFS, RRFS, GEFS: the newest run(s), plus the one before until the newest is complete | - | run folders outside the kept runs, temp files over an hour old |
+| `stratoform-feeds` | one file per layer; GLM one file per UTC hour | boundary cache 31 days, GLM 24 h | files of layers that no longer exist (hourly sweep) |
+
+The age limit defaults to `SC_MAX_FRAME_AGE_HOURS` (24 when unset; 0 keeps
+the count limit only). A frame's age is read from its timestamp folder name,
+so frames of a slow product (hourly rainfall) or of a station that stopped
+reporting do not stay for days.
 
 `stratoform-l3` also *reads* the MRMS directory (`--mrms-data-dir`, default
 `$SC_DATA_ROOT/mrms`) for the full-domain precipitation-type grid used by
@@ -89,13 +114,29 @@ look in the MRMS directory.
 --once                One fetch/process cycle, then exit
 --interval N          Seconds between cycles (default 120)
 --validate            Read back each RDA file and report coverage
---max-frames N        Frames kept per product (default 180)
+--max-frames N        Frames kept per product (default 90)
+--max-age-hours N     Frames older than this are deleted (default 24)
 --grid-step-deg DEG   Cartesian grid spacing (default 0.02)
 --polar               Polar output instead of Cartesian
 --no-hrrr             No HRRR (precipitation type from MRMS and METARs only)
 ```
 
 Run `stratoform-mrms --help` for the polar geometry options.
+
+Besides reflectivity and precipitation type it writes these MRMS grids as
+16-bit Cartesian frames (0.02°, the native cells' maximum), each kept for its
+own number of frames:
+
+| Product | MRMS field | Unit |
+| --- | --- | --- |
+| `mrms_mesh`, `mrms_mesh_60`, `mrms_mesh_1440` | MESH, 60 min and 24 h maximum | in |
+| `mrms_rot_low_60`, `mrms_rot_mid_60`, `mrms_rot_low_1440` | 0-2 km / 3-6 km rotation tracks | 10⁻³ s⁻¹ |
+| `mrms_etop18`, `mrms_etop50` | 18 / 50 dBZ echo tops | kft |
+| `mrms_qpe_01h`, `mrms_qpe_24h`, `mrms_qpe_72h` | radar-only 1 h, multi-sensor 24 h / 72 h QPE | in |
+
+## stratoform-models
+
+See [models/README.md](./models/README.md).
 
 ## Tools
 

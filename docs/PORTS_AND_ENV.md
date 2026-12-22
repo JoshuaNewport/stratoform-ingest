@@ -7,6 +7,8 @@
 | `stratoform-l2` admin API | 13480 | `127.0.0.1` | `--port`, `--admin-bind`, `--no-http` |
 | `stratoform-l3` admin API | 13481 | `127.0.0.1` | `--port`, `--admin-bind`, `--no-http` |
 | `stratoform-mrms` | none | - | - |
+| `stratoform-models` | none | - | - |
+| `stratoform-feeds` | none | - | - |
 
 The admin APIs can change station lists and configuration, so they are only
 reachable from the host unless `--admin-bind 0.0.0.0` (or another address) is
@@ -19,10 +21,12 @@ given. Before the merge both bound `0.0.0.0`.
 | `stratoform-l2` | `$SC_DATA_ROOT/l2` | `l2` | `--data-dir` |
 | `stratoform-l3` | `$SC_DATA_ROOT/l3` | `l3` | `--data-dir` |
 | `stratoform-mrms` | `$SC_DATA_ROOT/mrms` | `mrms` | `--data-dir` |
+| `stratoform-models` | `$SC_DATA_ROOT/models` | `models` | `--data-dir` |
+| `stratoform-feeds` | `$SC_DATA_ROOT/feeds` | `feeds` | `--data-dir` |
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `SC_DATA_ROOT` | `/srv/stratoform/data` | Parent of the three directories above |
+| `SC_DATA_ROOT` | `/srv/stratoform/data` | Parent of the directories above |
 
 How the parent is chosen, first match wins:
 
@@ -51,6 +55,12 @@ Files kept inside each root: `index.db` (SQLite frame index), the
 Every variable has a family prefix. The pre-merge name in the last column is
 still read when the new one is unset, with a one-time deprecation warning on
 stderr.
+
+### All daemons
+
+| Variable | Meaning |
+| --- | --- |
+| `SC_MAX_FRAME_AGE_HOURS` | Frames older than this many hours are deleted (default 24; 0 = count limit only). Per daemon: `max_frame_age_hours` in the Level II / III config, `--max-age-hours` for MRMS. See [RUNNING.md](./RUNNING.md#how-long-data-is-kept). |
 
 ### Level II (`stratoform-l2`)
 
@@ -90,3 +100,19 @@ None are needed in normal operation. Each is `SC_` plus its deprecated
 | `SC_MRMS_NCEP_ONLY` | Read MRMS and HRRR from NCEP/NOMADS HTTPS only, skipping the `noaa-mrms-pds` / `noaa-hrrr-bdp-pds` S3 buckets |
 | `SC_MRMS_SKIP_HRRR` | Skip all HRRR fetching (precipitation type then uses MRMS and METARs only) |
 | `SC_MRMS_SKIP_METAR` | Skip METAR votes and fact-checks |
+| `SC_MRMS_SKIP_OBS_PASS` | Diagnostics only: turn off the METAR ground-truth and observation-corrected wet-bulb pass, for A/B comparison |
+| `SC_MRMS_DEBUG_POINTS` | Diagnostics only: `label:lat,lon;...` logs every precipitation-type source and the result at those points each cycle |
+
+### Models (`stratoform-models`)
+
+| Variable | Meaning |
+| --- | --- |
+| `SC_MODELS_NOMADS_ONLY` | Read the models from NOMADS only, skipping the `noaa-hrrr-bdp-pds`, `noaa-gfs-bdp-pds`, `noaa-rrfs-ops-pds` and `noaa-gefs-pds` S3 buckets (same as `--nomads-only`) |
+| `SC_MODELS_LIST` | Models stratoform-models processes, from `hrrr,gfs,rrfs,gefs` (default all; same as `--models`) |
+
+### Feeds (`stratoform-feeds`)
+
+| Variable | Meaning |
+| --- | --- |
+| `SC_FEEDS_WORKERS` | Jobs that may run at once (default 4; `--workers` wins) |
+| `SC_FEEDS_GLM_HOURS` | Hours of GLM lightning kept in `glm/` (default 24) |
