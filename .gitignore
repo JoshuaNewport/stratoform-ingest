@@ -32,3 +32,5 @@ __pycache__/
 python/*.RDA
 python/*.png
 CMakeUserPresets.json
+# local snapshots taken before risky edits
+deploy/backups/
