@@ -2265,7 +2265,41 @@ constexpr double kObsSnowWarmNoseMaxC = 1.0;
 // Phase weight of one station about 40 native cells away.
 constexpr double kObsPhaseEvidenceMinWeight = 1.5e-4;
 
+// Scoring hold-out. With SC_MRMS_METAR_HOLDOUT=N (N >= 2), every station
+// whose id hashes to 0 mod N is left out of the consensus entirely: no vote,
+// no fact-check, no ground truth, no observation analysis. Its precipitation
+// report is kept so the finished grid can be scored against a station it never
+// saw (written as holdout.csv beside the full-domain grid). Off by default.
+struct HeldOutMetar {
+    std::string id;
+    std::string observedTime;  // ISO time from the METAR cache
+    double lat = 0.0;
+    double lon = 0.0;
+    double colF = 0.0;
+    double rowF = 0.0;
+    long long ageSeconds = 0;
+    uint8_t type = kPrecipTypeEmpty;
+};
+
+int metarHoldoutModulus() {
+    const char* value = mrmsEnv("MRMS_METAR_HOLDOUT");
+    if (value == nullptr) return 0;
+    const int n = std::atoi(value);
+    return n >= 2 ? n : 0;
+}
+
+bool isHeldOutStation(const std::string& id, int modulus) {
+    if (modulus < 2) return false;
+    uint32_t hash = 2166136261u;  // FNV-1a: stable across runs and builds
+    for (unsigned char c : id) {
+        hash ^= c;
+        hash *= 16777619u;
+    }
+    return hash % static_cast<uint32_t>(modulus) == 0;
+}
+
 struct MetarTypeGrid {
+    std::vector<HeldOutMetar> heldOut;
     std::string timestamp;
     long ni = 0;
     long nj = 0;
@@ -2467,7 +2501,9 @@ bool fetchMetarTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
         (hrrrTerrainM != nullptr ? "|terrain" : "|no-terrain") +
         (hrrrProfile != nullptr && hrrrProfile->valid()
              ? "|profile" + hrrrProfile->timestamp
-             : std::string("|no-profile"));
+             : std::string("|no-profile")) +
+        "|holdout" + std::to_string(metarHoldoutModulus());
+    out.heldOut.clear();
     out.timestamp = mrmsTimestamp;
     out.ni = grid.ni;
     out.nj = grid.nj;
@@ -2528,6 +2564,8 @@ bool fetchMetarTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
     // Keep only the newest qualifying report per station. One station therefore
     // casts at most one vote in any native cell, regardless of station density.
     std::map<std::string, MetarStationVote> stations;
+    const int holdoutModulus = metarHoldoutModulus();
+    std::map<std::string, HeldOutMetar> heldOut;
     std::istringstream input(csv);
     std::string line;
     if (!std::getline(input, line)) return false;  // header
@@ -2588,6 +2626,14 @@ bool fetchMetarTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
         if (!gridLocationForLatLon(grid, lat, lon, colF, rowF)) continue;
 
         const std::string stationId = fields[1];
+        if (isHeldOutStation(stationId, holdoutModulus)) {
+            if (type == kPrecipTypeEmpty) continue;
+            auto held = heldOut.find(stationId);
+            if (held != heldOut.end() && held->second.ageSeconds <= ageSeconds) continue;
+            heldOut[stationId] = HeldOutMetar{stationId, fields[2], lat, lon, colF, rowF,
+                                              ageSeconds, static_cast<uint8_t>(type)};
+            continue;
+        }
         auto it = stations.find(stationId);
         if (it != stations.end() && it->second.ageSeconds <= ageSeconds) continue;
         stations[stationId] = MetarStationVote{
@@ -2964,6 +3010,12 @@ bool fetchMetarTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
             std::to_string(byType[kPrecipTypeSnow]) + "/" +
             std::to_string(byType[kPrecipTypeSleet]) + "/" +
             std::to_string(byType[kPrecipTypeFreezingRain]));
+    for (auto& entry : heldOut) out.heldOut.push_back(std::move(entry.second));
+    if (holdoutModulus >= 2) {
+        logInfo("METAR hold-out: 1/" + std::to_string(holdoutModulus) +
+                " of stations left out; " + std::to_string(out.heldOut.size()) +
+                " of them report precipitation");
+    }
     cachedKey = cacheKey;
     cached = out;
     return true;
@@ -4715,6 +4767,65 @@ bool processProduct(const Options& options, sqlite3* db, const ProductSpec& spec
     return true;
 }
 
+// Score input for python/mrms/precip_type_scorecard.py: each held-out station's
+// report beside the class the consensus put at its cell, and the nearest class
+// within kHoldoutSearchCells (so a station just outside the echo still counts
+// for type, apart from detection).
+constexpr int kHoldoutSearchCells = 3;
+
+void writeMetarHoldout(const Options& options, const MetarTypeGrid& metar,
+                       const GribGrid& grid, const std::vector<uint8_t>& resolved,
+                       const std::string& timestamp) {
+    if (metarHoldoutModulus() < 2) return;
+    if (resolved.size() != static_cast<size_t>(grid.ni) * static_cast<size_t>(grid.nj)) return;
+    const fs::path dir = options.dataDir / kStation / "mrms" /
+                         kPrecipFullSpec.id / timestamp;
+    const fs::path finalPath = dir / "holdout.csv";
+    const fs::path tempPath = dir / "holdout.csv.tmp";
+    std::ofstream out(tempPath);
+    if (!out) {
+        logError("Cannot write " + tempPath.string());
+        return;
+    }
+    out << "station,observed_time,lat,lon,age_s,observed,at_cell,nearest,nearest_cells\n";
+    auto classAt = [&](long col, long row) -> int {
+        if (col < 0 || row < 0 || col >= grid.ni || row >= grid.nj) return 0;
+        return resolved[static_cast<size_t>(row) * static_cast<size_t>(grid.ni) +
+                        static_cast<size_t>(col)];
+    };
+    for (const HeldOutMetar& station : metar.heldOut) {
+        const long col = std::lround(station.colF);
+        const long row = std::lround(station.rowF);
+        const int atCell = classAt(col, row);
+        int nearest = 0;
+        int nearestCells = -1;
+        for (int radius = 0; radius <= kHoldoutSearchCells && nearest == 0; ++radius) {
+            int bestDist2 = std::numeric_limits<int>::max();
+            for (int dr = -radius; dr <= radius; ++dr) {
+                for (int dc = -radius; dc <= radius; ++dc) {
+                    if (std::max(std::abs(dr), std::abs(dc)) != radius) continue;
+                    const int value = classAt(col + dc, row + dr);
+                    if (value < kPrecipTypeRain || value > kPrecipTypeFreezingRain) continue;
+                    const int dist2 = dr * dr + dc * dc;
+                    if (dist2 < bestDist2) {
+                        bestDist2 = dist2;
+                        nearest = value;
+                    }
+                }
+            }
+            if (nearest != 0) nearestCells = radius;
+        }
+        out << station.id << ',' << station.observedTime << ','
+            << station.lat << ',' << station.lon << ',' << station.ageSeconds << ','
+            << static_cast<int>(station.type) << ',' << atCell << ','
+            << nearest << ',' << nearestCells << '\n';
+    }
+    out.close();
+    std::error_code ec;
+    fs::rename(tempPath, finalPath, ec);
+    if (ec) logError("Failed to publish " + finalPath.string());
+}
+
 // Publish the HRRR steering wind beside the full-domain precip-type grid, so
 // the single-site fetcher can trace where precipitation seen aloft lands. Two
 // 8-bit grid frames, level = round(2 * m/s) + 128 (0.5 m/s steps, +-63 m/s);
@@ -5066,6 +5177,10 @@ bool runCycle(const Options& options, sqlite3*& db) {
         if (fullOk) {
             writeSteeringWind(options, hrrrProfile.wind,
                               reflectivityData.timestamp);
+            if (metarReady) {
+                writeMetarHoldout(options, metarTypes, precipData.grid,
+                                  fullResolved, reflectivityData.timestamp);
+            }
         }
     }
 
