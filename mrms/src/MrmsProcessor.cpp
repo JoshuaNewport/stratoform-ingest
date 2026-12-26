@@ -2279,6 +2279,7 @@ struct HeldOutMetar {
     double rowF = 0.0;
     long long ageSeconds = 0;
     uint8_t type = kPrecipTypeEmpty;
+    double elevationRaw = std::numeric_limits<double>::quiet_NaN();  // cache column, m or ft
 };
 
 int metarHoldoutModulus() {
@@ -2631,7 +2632,8 @@ bool fetchMetarTypes(const GribGrid& grid, const std::string& mrmsTimestamp,
             auto held = heldOut.find(stationId);
             if (held != heldOut.end() && held->second.ageSeconds <= ageSeconds) continue;
             heldOut[stationId] = HeldOutMetar{stationId, fields[2], lat, lon, colF, rowF,
-                                              ageSeconds, static_cast<uint8_t>(type)};
+                                              ageSeconds, static_cast<uint8_t>(type),
+                                              elevationRaw};
             continue;
         }
         auto it = stations.find(stationId);
@@ -3578,6 +3580,22 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
                         static_cast<size_t>(col)] = label;
         }
     }
+    // Held-out stations are traced too, so each wrong type the scorecard
+    // lists has its inputs in the log ("Precip debug holdout:<id> ...").
+    if (metar != nullptr) {
+        for (const HeldOutMetar& station : metar->heldOut) {
+            const long col = std::lround(station.colF);
+            const long row = std::lround(station.rowF);
+            if (col < 0 || row < 0 || col >= ni || row >= nj) continue;
+            debugPoints.emplace(static_cast<size_t>(row) * static_cast<size_t>(ni) +
+                                    static_cast<size_t>(col),
+                                "holdout:" + station.id + ":obs" +
+                                    std::to_string(station.type) + ":elev" +
+                                    (std::isfinite(station.elevationRaw)
+                                         ? std::to_string(std::lround(station.elevationRaw))
+                                         : std::string("?")));
+        }
+    }
 
     for (size_t i = 0; i < count; ++i) {
         std::array<float, 6> votes{};
@@ -3845,6 +3863,8 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
                                                      ? metar->snowFraction[metar->coarseIndex(i)]
                                                      : std::numeric_limits<double>::quiet_NaN()) +
                         " ground-truth=" + std::to_string(metar != nullptr ? metar->groundTruth[i] : 0) +
+                        " hrrr-terrain-m=" + std::to_string(
+                            hrrr != nullptr && i < hrrr->terrainM.size() ? hrrr->terrainM[i] : 0) +
                         " votes r/s/ip/zr=" + fmt(votes[2]) + "/" + fmt(votes[3]) + "/" +
                         fmt(votes[4]) + "/" + fmt(votes[5]) +
                         " winner=" + std::to_string(winner));
