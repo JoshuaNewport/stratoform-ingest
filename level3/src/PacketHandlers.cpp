@@ -100,10 +100,11 @@ bool RadialPacketHandler::Parse(std::istream& is, uint16_t packet_code, const Pa
             break;
         case 180: // TDR
         case 182: // TDV
-            multiplier = 0.00015f;
-            break;
         case 186: // TZL
-            multiplier = 0.0003f;
+            // TDWR products carry a range scale of 1, so the multiplier
+            // scheme below would give 0.15 m gates. Their bins are fixed by
+            // the radar: 150 m for TZ/TV, 300 m for the long-range TZL.
+            multiplier = 0.0f;
             break;
         case 20:  // N0R (some versions)
         case 25:  // N0Z
@@ -120,6 +121,8 @@ bool RadialPacketHandler::Parse(std::istream& is, uint16_t packet_code, const Pa
 
     // If range_scale is 1000 and multiplier is 0.00025, result is 0.25km
     frame.gate_spacing = actual_range_scale * multiplier;
+    if (ctx.product_code == 180 || ctx.product_code == 182) frame.gate_spacing = 0.15f;
+    if (ctx.product_code == 186) frame.gate_spacing = 0.3f;
     frame.first_gate_dist = ntohs(first_bin) * 0.001f;
 
     bool has_data = false;
@@ -211,10 +214,11 @@ bool RleRadialPacketHandler::Parse(std::istream& is, uint16_t packet_code, const
             break;
         case 180: // TDR
         case 182: // TDV
-            multiplier = 0.00015f;
-            break;
         case 186: // TZL
-            multiplier = 0.0003f;
+            // TDWR products carry a range scale of 1, so the multiplier
+            // scheme below would give 0.15 m gates. Their bins are fixed by
+            // the radar: 150 m for TZ/TV, 300 m for the long-range TZL.
+            multiplier = 0.0f;
             break;
         case 20:  // N0R (some versions)
         case 25:  // N0Z
@@ -231,6 +235,8 @@ bool RleRadialPacketHandler::Parse(std::istream& is, uint16_t packet_code, const
 
     // If range_scale is 1000 and multiplier is 0.00025, result is 0.25km
     frame.gate_spacing = actual_range_scale * multiplier;
+    if (ctx.product_code == 180 || ctx.product_code == 182) frame.gate_spacing = 0.15f;
+    if (ctx.product_code == 186) frame.gate_spacing = 0.3f;
     frame.first_gate_dist = ntohs(first_bin) * 0.001f;
 
     bool has_data = false;
