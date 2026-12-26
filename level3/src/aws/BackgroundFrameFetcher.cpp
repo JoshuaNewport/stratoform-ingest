@@ -34,6 +34,24 @@ static std::string get_s3_station_id(const std::string& radarId) {
     return radarId.substr(siteIdIndex);
 }
 
+// Terminal Doppler Weather Radars are monitored as T + their bucket site id
+// (TDFW -> DFW). Every T-prefixed id is a TDWR except TJUA, the San Juan
+// WSR-88D. A TDWR publishes only the TZ/TV products and a WSR-88D never does,
+// so each station polls only its own radar's products: every pair costs one
+// S3 listing per poll.
+static bool is_tdwr_station(const std::string& radarId) {
+    return radarId.size() == 4 && radarId[0] == 'T' && radarId != "TJUA";
+}
+
+static bool is_tdwr_product(const std::string& awips) {
+    return awips.rfind("TZ", 0) == 0 || awips.rfind("TV", 0) == 0;
+}
+
+static bool product_applies_to_station(const std::string& radarId,
+                                       const std::string& awips) {
+    return is_tdwr_station(radarId) == is_tdwr_product(awips);
+}
+
 namespace {
 
 // Single-site precipitation type is sampled from the full-domain consensus
@@ -427,7 +445,9 @@ bool generateSingleSitePrecipType(FrameStorageManager& storage,
     if (disabled != nullptr && std::strcmp(disabled, "0") == 0) {
         return false;
     }
-    if (reflectivity.product_code != 94 && reflectivity.product_code != 153) {
+    // 94/153: WSR-88D reflectivity; 180: TDWR reflectivity (TZ0-TZ2).
+    if (reflectivity.product_code != 94 && reflectivity.product_code != 153 &&
+        reflectivity.product_code != 180) {
         return false;
     }
     if (!lowestTiltTracker().isLowest(station, reflectivity.elevation)) {
@@ -863,6 +883,7 @@ std::optional<DiscoveryItem> BackgroundFrameFetcher::make_discovery_item_from_ke
         std::find(products.begin(), products.end(), product) == products.end()) {
         return std::nullopt;
     }
+    if (!product_applies_to_station(matched_station, product)) return std::nullopt;
 
     DiscoveryItem item;
     item.station = matched_station;
@@ -928,6 +949,7 @@ std::pair<size_t, size_t> BackgroundFrameFetcher::refresh() {
     for (const auto& station : stations) {
         for (const auto& product : products) {
             if (should_stop_.load()) break;
+            if (!product_applies_to_station(station, product)) continue;
 
             {
                 // Cadence-adaptive gate: only poll pairs whose poll deadline

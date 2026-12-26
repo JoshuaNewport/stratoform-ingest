@@ -73,8 +73,13 @@ void ProductDatabase::InitializeProducts() {
     add_product(173, "DUA", "Digital 3-Hour Accumulation", {"DU3"}, "precipitation", "three_hour_rainfall", true, {16});
     add_product(176, "DPR", "Digital Instantaneous Precipitation Rate", {"DPR"}, "precipitation", "precip_rate", true, {28});
     add_product(177, "HHC", "Hybrid Hydrometeor Classification", {"HHC"}, "hydrometeor_classification", "hydrometeor_classification", true, {16});
-    add_product(180, "TDR", "Digital Reflectivity (Long Range)", {"TZ0", "TZ1", "TZ2"}, "digital_reflectivity_long", "digital_reflectivity_long", true, {16});
-    add_product(182, "TDV", "Digital Velocity (Long Range)", {"TV0", "TV1", "TV2"}, "digital_velocity_long", "digital_velocity_long", true, {16});
+    // TDWR (Terminal Doppler Weather Radar) reflectivity and velocity, three
+    // tilts each, polled only for TDWR stations (T + site, e.g. TDFW). They are
+    // stored under the WSR-88D super-res names, so StratoForm shows a TDWR with
+    // its usual Reflectivity and Velocity products and precip type pairs with
+    // TDWR reflectivity like any other site's.
+    add_product(180, "TDR", "TDWR Digital Reflectivity", {"TZ0", "TZ1", "TZ2"}, "digital_reflectivity_long", "super_res_reflectivity", true, {16});
+    add_product(182, "TDV", "TDWR Digital Velocity", {"TV0", "TV1", "TV2"}, "digital_velocity_long", "super_res_velocity", true, {16});
     // Internal: station precipitation type generated from MRMS consensus.
     add_product(199, "PCT", "Precipitation Type", {}, "precip_type", "precip_type", true, {8});
 }
