@@ -3529,6 +3529,7 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
     uint32_t hrrrAuthoritativeCells = 0;
     uint32_t mrmsSnowOverrides = 0;
     uint32_t mrmsSnowIceKept = 0;
+    uint32_t borrowedColdSnowCells = 0;
     uint32_t hrrrProfileRejects = 0;
     std::array<uint32_t, 6> hrrrProfileRejectsByType{};
     uint32_t metarFrozenRejects = 0;
@@ -3636,10 +3637,35 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
         addVote(metarType, kSourceMetar, metarWeight);
         if (metarType != kPrecipTypeEmpty && nationalCell) ++metarVoteCells;
 
-        const uint8_t hrrrCoverageType =
+        uint8_t hrrrCoverageType =
             hrrr != nullptr && i < hrrrCoverage.size()
                 ? hrrrCoverage[i]
                 : static_cast<uint8_t>(kHrrrTypeEmpty);
+
+        // A range-filled (borrowed) HRRR class can come from a warmer valley
+        // or a lower slope up to hrrrAuthoritativeCoverageCells() away. Where
+        // the cell has no direct HRRR class and MRMS sees nothing (often a
+        // radar-blind valley), the cell's own HRRR column decides: if it
+        // passes the snow-correction test (2 m wet-bulb and warm nose on the
+        // cold side), a borrowed rain, sleet or freezing-rain class becomes
+        // snow. Sleet and freezing rain need a warm layer this column does not
+        // have. The METAR fact-check and profile gate below still apply.
+        bool borrowedColdSnow = false;
+        if (profileUsable && i < profile->t2mC.size() && hrrr != nullptr &&
+            i < hrrr->data.size() && mrmsType == kPrecipTypeEmpty &&
+            (hrrrCoverageType == kPrecipTypeRain ||
+             hrrrCoverageType == kPrecipTypeSleet ||
+             hrrrCoverageType == kPrecipTypeFreezingRain)) {
+            const uint8_t direct = hrrr->data[i];
+            const bool directClass = direct >= kPrecipTypeRain &&
+                                     direct <= kPrecipTypeFreezingRain;
+            if (!directClass &&
+                profileSupportsSnowCorrection(*profile, i, snowThresholds)) {
+                hrrrCoverageType = kPrecipTypeSnow;
+                borrowedColdSnow = true;
+                ++borrowedColdSnowCells;
+            }
+        }
         const bool haveHrrrCoverage =
             hrrrCoverageType >= kPrecipTypeRain &&
             hrrrCoverageType <= kPrecipTypeFreezingRain;
@@ -3842,6 +3868,7 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
                         " mrms=" + std::to_string(mrmsType) +
                         " hrrr-direct=" + std::to_string(hrrr != nullptr ? hrrr->data[i] : 0) +
                         " hrrr-coverage=" + std::to_string(hrrrCoverageType) +
+                        " borrowed-cold-snow=" + std::to_string(borrowedColdSnow ? 1 : 0) +
                         " hrrr-t2m=" + fmt(t2) + " hrrr-td2m=" + fmt(d2) +
                         " hrrr-tw=" + fmt(wetBulbC(t2, d2)) +
                         " warm-nose=" + fmt(haveProfile ? profileWarmNoseC(*profile, i)
@@ -3894,6 +3921,7 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
             " mrms-valid-cells=" + std::to_string(mrmsValidCells) +
             " hrrr-outside-mrms-skipped=" +
             std::to_string(hrrrOutsideMrmsSkipped) +
+            " borrowed-cold-snow-cells=" + std::to_string(borrowedColdSnowCells) +
             " hrrr-profile-rejects=" + std::to_string(hrrrProfileRejects) +
             " (rain/snow/sleet/fr=" +
             std::to_string(hrrrProfileRejectsByType[kPrecipTypeRain]) + "/" +
