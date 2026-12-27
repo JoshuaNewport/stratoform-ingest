@@ -1297,7 +1297,10 @@ bool BackgroundFrameFetcher::fetch_and_process(const DiscoveryItem& item) {
             const int16_t product_code = parser.product_description_block().product_code;
             if (IsFeatureProduct(product_code)) {
                 FeatureFrame feature = parser.ExtractFeatureFrame();
-                if (feature.features.empty() && feature.text_lines.empty()) {
+                const bool none_detected = feature.features.empty() &&
+                                           feature.text_lines.empty() &&
+                                           parser.has_no_data_blocks();
+                if (feature.features.empty() && feature.text_lines.empty() && !none_detected) {
                     log_error("Parsed feature product for " + item.key + " has no features or text");
                     frames_failed_.fetch_add(1);
                     std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -1334,8 +1337,12 @@ bool BackgroundFrameFetcher::fetch_and_process(const DiscoveryItem& item) {
                     station_last_fetch_time_[item.station] = std::chrono::system_clock::now();
                 }
 
+                // A product with nothing detected is stored as an empty
+                // feature frame, so "no circulations" is not mistaken for
+                // missing data downstream.
                 log_info("Successfully processed feature product " + item.key +
-                         " (" + std::to_string(feature_count) + " features)");
+                         (none_detected ? std::string(" (none detected)")
+                                        : " (" + std::to_string(feature_count) + " features)"));
                 return true;
             }
 
