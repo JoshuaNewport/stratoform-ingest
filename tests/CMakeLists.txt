@@ -38,6 +38,7 @@ if(SCI_BUILD_L2)
     set(L2_DATA ${SCI_TEST_DATA_DIR}/l2)
     set(L2_LIBS sci_core sci_l2)
     find_package(ZLIB REQUIRED)
+    find_package(BZip2 REQUIRED)
 
     # Unit tests
     sci_add_test(l2_unit_parser_metadata l2/unit/test_parser_metadata.cpp LIBS ${L2_LIBS} ARGS ${L2_DATA}/KTLX20260209_162244_V06)
@@ -75,8 +76,10 @@ endif()
 # ----------------------------------------------------------- Level III ----
 if(SCI_BUILD_L3)
     find_package(ZLIB REQUIRED)
+    find_package(BZip2 REQUIRED)
     sci_add_test(l3_unit_retention l3/test_retention.cpp LIBS sci_core sci_l3 ${SCI_SQLITE3_TARGET})
     sci_add_test(l3_unit_parser_short_input l3/test_parser_short_input.cpp LIBS sci_core sci_l3 ZLIB::ZLIB)
+    sci_add_test(l3_unit_parser_truncated_bzip2 l3/test_parser_truncated_bzip2.cpp LIBS sci_core sci_l3 BZip2::BZip2)
     sci_add_test(l3_unit_fetch_retry l3/test_fetch_retry.cpp LIBS sci_l3)
     sci_add_test(l3_unit_config    l3/test_level3_config.cpp LIBS sci_core sci_l3)
 endif()

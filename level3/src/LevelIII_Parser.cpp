@@ -985,7 +985,16 @@ bool Parser::DecompressBzip2(std::istream& is, std::ostream& os, size_t compress
             BZ2_bzDecompressEnd(&strm);
             return false;
         }
-        os.write(out, OUT_CHUNK - strm.avail_out);
+        const size_t produced = OUT_CHUNK - strm.avail_out;
+        // A stream cut short (compressed_size from the message header is
+        // smaller than the real stream, or the object is truncated) makes
+        // libbz2 return BZ_OK with all input used and nothing produced on
+        // every call: without this check the loop spins forever.
+        if (ret == BZ_OK && strm.avail_in == 0 && produced == 0) {
+            BZ2_bzDecompressEnd(&strm);
+            return false;
+        }
+        os.write(out, produced);
     } while (ret != BZ_STREAM_END);
     BZ2_bzDecompressEnd(&strm);
     return true;
