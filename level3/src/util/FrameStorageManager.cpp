@@ -338,8 +338,12 @@ bool FrameStorageManager::save_frame_bitmask(const std::string& station, int16_t
         return false;
     }
 
+    // "p" is the product (storage category, e.g. "super_res_reflectivity"),
+    // as FILE_FORMAT.md documents and the client reads it; the AWIPS id of the
+    // source product (e.g. "N0B") is kept in "awips".
     json metadata = {
-        {"s", station}, {"pc", product_code}, {"p", product_name}, {"t", timestamp}, {"e", elevation},
+        {"s", station}, {"pc", product_code}, {"p", storage_category}, {"awips", product_name},
+        {"t", timestamp}, {"e", elevation},
         {"f", "b"}, {"b", (int)storage_bits}, {"r", num_rays}, {"g", num_gates}, {"gs", gate_spacing},
         {"fg", first_gate}, {"v", values.size()}, {"qmin", qmin}, {"qmax", qmax}
     };
@@ -445,7 +449,7 @@ bool FrameStorageManager::save_precipitation_type_frame(const RadarFrame& frame,
     const size_t old_size = existed ? fs::file_size(final_path, ec) : 0;
     std::string publish_error;
     if (!sci::core::atomic_publish(final_path, [&frame](const fs::path& temp_path) {
-            return RdaWriter::Write(temp_path.string(), frame);
+            return RdaWriter::Write(temp_path.string(), frame, "precipitation_type");
         }, &publish_error)) {
         log_error("Failed to publish precipitation type frame " + final_path.string() +
                   ": " + publish_error);
@@ -556,7 +560,8 @@ bool FrameStorageManager::save_volumetric_bitmask(const std::string& station, in
     if (!ensure_directory_exists(dir)) return false;
 
     json metadata = {
-        {"s", station}, {"p", product_name}, {"t", timestamp},
+        {"s", station}, {"pc", product_code}, {"p", storage_category}, {"awips", product_name},
+        {"t", timestamp},
         {"f", "b"}, {"b", (int)storage_bits}, {"tilts", elevations}, {"r", num_rays}, {"g", num_gates},
         {"gs", gate_spacing}, {"fg", first_gate}, {"v", values.size()}, {"qmin", qmin}, {"qmax", qmax}
     };
