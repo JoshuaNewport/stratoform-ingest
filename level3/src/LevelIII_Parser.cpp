@@ -326,11 +326,18 @@ bool Parser::LoadData(std::istream& is) {
         data.assign(std::istreambuf_iterator<char>(is), std::istreambuf_iterator<char>());
     }
 
-    if (data.empty()) return false;
+    // A product is at least the 18-byte message header plus the 102-byte
+    // product description block. Shorter input (a truncated object, a zlib
+    // member that inflates to a few bytes) is rejected here: the anchor scan
+    // below reads 18 bytes before and 14 after each candidate, and with
+    // fewer than 14 bytes `data.size() - 14` used to wrap around and walk
+    // far past the buffer.
+    constexpr size_t kMinMessageBytes = 18 + 102;
+    if (data.size() < kMinMessageBytes) return false;
 
     // 3. Search for Message Anchor (0xFFFF divider at offset 18 from start of message header)
     size_t divider_pos = std::string::npos;
-    for (size_t i = 18; i < data.size() - 14; ++i) {
+    for (size_t i = 18; i + 14 < data.size(); ++i) {
         if (static_cast<uint8_t>(data[i]) == 0xFF && static_cast<uint8_t>(data[i+1]) == 0xFF) {
             // Verify message header 18 bytes prior
             uint16_t msg_code_raw;
