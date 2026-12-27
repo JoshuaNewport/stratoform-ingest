@@ -154,8 +154,10 @@ Products with an hourly maximum or an accumulation have no F00.
 ## GFS products
 
 Same ids, units and meaning as the HRRR products of the same name; codes
-3101-3148. Accumulations, maxima and minima cover the last 6 hours and have no
-F000.
+3101-3148. Accumulations, maxima, minima and averages cover the last 6 hours,
+have no F000 and are written only on 6-hour marks: with `--gfs-step 3` the
+files in between (F003, F009, ...) hold 3-hour buckets ("6-9 hour max fcst"),
+which are not used.
 
 `sbcape`, `mlcape`, `mucape`, `sbcin`, `mlcin`, `lftx`, `bestli` (4LFTX
 surface), `srh03`, `shear500` (10 m to 500 mb bulk wind difference, kt; the

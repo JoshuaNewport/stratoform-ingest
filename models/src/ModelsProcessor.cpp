@@ -26,6 +26,7 @@
 
 #include "sci/models/ModelsProcessor.h"
 #include "sci/models/WindRotation.h"
+#include "sci/models/IdxPeriod.h"
 #include "sci/core/DataRoot.h"
 #include "sci/core/Retention.h"
 #include "sci/l3/LevelIII_Types.h"
@@ -100,6 +101,8 @@ void logError(const std::string& message) {
 //   "max"     the maximum over the last step ("... max fcst")
 //   "min"     the minimum over the last step ("... min fcst")
 //   "ave"     the average over the last step ("0-6 hour ave fcst")
+// For GFS and GEFS the step is 6 h: these products exist only on 6-hour marks
+// (the GFS 3-hourly files in between hold 3-hour buckets; see IdxPeriod.h).
 // Products with an accumulated, maximum, minimum or average field have no F00.
 // A product listed here that the model's files lack is looked for again on
 // every pass of every hour, so the tables list only what the files carry.
@@ -1619,14 +1622,15 @@ std::string fieldKey(const Field& f) {
 enum class HourResult { Written, NotOut, Failed };
 
 // Whether a product can exist at forecast hour `fh`. Accumulated, max/min and
-// average fields have no F00. An "acc1" field is the accumulation over the
+// average fields have no F00. "acc1", "max", "min" and "ave" fields cover the
 // model's accStep (6 h for GFS and GEFS), which the files carry only on
-// multiples of that step: at GFS F009 the APCP bucket is "6-9 hour acc", not
-// a 6-hour total. Asking for it there would fail the hour on every pass.
+// multiples of that step: at GFS F009 the APCP bucket is "6-9 hour acc" and
+// TMAX is "6-9 hour max fcst", 3-hour values under 6-hour product names.
+// (Asking for an acc1 field there would also fail the hour on every pass.)
 bool availableAt(const ModelDef& m, const ProductSpec& p, int fh) {
     if (fh == 0) return hasF00(p);
     for (const auto& f : p.fields)
-        if (f.when && std::strcmp(f.when, "acc1") == 0 && m.accStep > 1 && fh % m.accStep != 0) return false;
+        if (f.when && std::strcmp(f.when, "accrun") != 0 && !periodFieldAt(fh, m.accStep)) return false;
     return true;
 }
 
@@ -1743,7 +1747,8 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
         if (std::strcmp(f.when, "acc1") == 0) return when.rfind(acc1, 0) == 0;
         if (std::strcmp(f.when, "accrun") == 0)
             return when.rfind(accRun, 0) == 0 || (!accRunDays.empty() && when.rfind(accRunDays, 0) == 0);
-        return when.find(std::string(" ") + f.when + " fcst") != std::string::npos;
+        // max / min / ave: exactly the model's period ending at fh (IdxPeriod.h).
+        return matchesPeriod(when, fh, m.accStep, f.when);
     };
 
     struct Job { std::string key; IdxLine line; Source src; };
