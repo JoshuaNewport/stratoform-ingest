@@ -14,6 +14,13 @@ The admin APIs can change station lists and configuration, so they are only
 reachable from the host unless `--admin-bind 0.0.0.0` (or another address) is
 given. Before the merge both bound `0.0.0.0`.
 
+Binding to `127.0.0.1` does not stop a web page open in a browser on the same
+host from sending requests, so the admin APIs also refuse cross-origin
+browser requests: no CORS headers are sent, `POST`/`DELETE` carrying a
+foreign `Origin` header get `403`, and `POST` must use
+`Content-Type: application/json` (`415` otherwise). A browser-based admin
+console needs its origin listed in `SC_ADMIN_CORS_ORIGINS`.
+
 ## Data roots
 
 | Daemon | Directory | `.owner` | Override |
@@ -61,6 +68,7 @@ stderr.
 | Variable | Meaning |
 | --- | --- |
 | `SC_MAX_FRAME_AGE_HOURS` | Frames older than this many hours are deleted (default 24; 0 = count limit only). Per daemon: `max_frame_age_hours` in the Level II / III config, `--max-age-hours` for MRMS. See [RUNNING.md](./RUNNING.md#how-long-data-is-kept). |
+| `SC_ADMIN_CORS_ORIGINS` | L2 / L3 admin API: comma-separated browser origins allowed to call it cross-origin, exact match (e.g. `http://localhost:8080`). Unset by default: no page on another origin can use the API. A page loaded from `file://` (such as an Electron console) usually sends `Origin: null`, the same value sandboxed iframes on any site send, so listing `null` re-opens the API to every web page. |
 
 ### Level II (`stratoform-l2`)
 
@@ -98,6 +106,7 @@ None are needed in normal operation. Each is `SC_` plus its deprecated
 | Variable | Meaning |
 | --- | --- |
 | `SC_MRMS_NCEP_ONLY` | Read MRMS and HRRR from NCEP/NOMADS HTTPS only, skipping the `noaa-mrms-pds` / `noaa-hrrr-bdp-pds` S3 buckets |
+| `SC_MRMS_STALE_MINUTES` | Age (default 10) past which the newest reflectivity / PrecipFlag key on S3 counts as stalled: the daemon logs an error and tries NCEP, using whichever is newer |
 | `SC_MRMS_SKIP_HRRR` | Skip all HRRR fetching (precipitation type then uses MRMS and METARs only) |
 | `SC_MRMS_SKIP_METAR` | Skip METAR votes and fact-checks |
 | `SC_MRMS_SKIP_OBS_PASS` | Diagnostics only: turn off the METAR ground-truth and observation-corrected wet-bulb pass, for A/B comparison |

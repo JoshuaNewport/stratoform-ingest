@@ -67,6 +67,16 @@ bool decompress_bz2_raw(const uint8_t* data, size_t size,
             decompressed.clear();
             return false;
         }
+
+        // All input used, room left for output and no stream end: the
+        // stream is truncated. libbz2 keeps returning BZ_OK without progress
+        // here, so without this check the loop never ends.
+        if (stream.avail_in == 0 && stream.avail_out > 0) {
+            std::cerr << "[L2] bzip2 stream truncated after " << size << " input bytes" << std::endl;
+            BZ2_bzDecompressEnd(&stream);
+            decompressed.clear();
+            return false;
+        }
         
         // OPTIMIZATION 4: Grow by 1.5x for fewer reallocations while reducing memory waste
         if (stream.avail_out == 0) {
@@ -177,6 +187,18 @@ bool decompress_ldm(const std::vector<uint8_t>& data,
             }
             
             if (ret != BZ_OK) {
+                BZ2_bzDecompressEnd(&stream);
+                decompressed.resize(out_offset);
+                break;
+            }
+
+            // Block input used up with output room left and no stream end:
+            // a truncated record (cut-short archive file). Drop the partial
+            // block and keep the complete records before it.
+            if (stream.avail_in == 0 && stream.avail_out > 0) {
+                std::cerr << "[L2] LDM record " << stream_count + 1 << " truncated (" << block_size
+                          << " compressed bytes); keeping " << stream_count << " complete record(s)"
+                          << std::endl;
                 BZ2_bzDecompressEnd(&stream);
                 decompressed.resize(out_offset);
                 break;

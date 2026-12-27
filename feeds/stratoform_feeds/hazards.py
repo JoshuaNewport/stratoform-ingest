@@ -3,11 +3,12 @@ NASA FIRMS satellite fire detections."""
 
 import csv
 import io
+import json
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 from .common import *  # noqa: F401,F403
-from .common import _geojson_out, log
+from .common import _geojson_out, _partial_out, log
 
 NHC_MS = "https://mapservices.weather.noaa.gov/tropical/rest/services/tropical/NHC_tropical_weather/MapServer/"
 RIV_MS = "https://mapservices.weather.noaa.gov/eventdriven/rest/services/water/riv_gauges/MapServer/0/query"
@@ -15,13 +16,52 @@ WFIGS = ("https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/"
          "WFIGS_Interagency_Perimeters_Current/FeatureServer/0/query")
 
 
+ARCGIS_MAX_PAGES = 50
+
+
+def _exceeded(data):
+    """ArcGIS flags a reply cut at the service's record limit; GeoJSON
+    replies put the flag in "properties", JSON ones at the top."""
+    props = data.get("properties")
+    return bool(data.get("exceededTransferLimit") or
+                (isinstance(props, dict) and props.get("exceededTransferLimit")))
+
+
+def _feature_key(f):
+    fid = f.get("id")
+    return ("id", fid) if fid is not None else ("json", json.dumps(f, sort_keys=True))
+
+
 def arcgis(url, **params):
+    """Every feature an ArcGIS query matches. A service answers at most its
+    maxRecordCount (2000 for the WFIGS layers) and sets exceededTransferLimit
+    when it cut the reply; the rest is asked for page by page with
+    resultOffset. A service that ignores resultOffset, or a result past
+    ARCGIS_MAX_PAGES pages, raises rather than return a truncated list."""
     q = {"where": "1=1", "outFields": "*", "f": "geojson"}
     q.update(params)
-    data = http_json(url + ("" if url.endswith("query") else "/query") + "?" + urlencode(q), timeout=60)
-    if not data or "features" not in data:
-        raise RuntimeError(f"bad ArcGIS reply from {url}")
-    return data["features"]
+    base = url + ("" if url.endswith("query") else "/query")
+    start = int(q.get("resultOffset", 0))
+    feats, seen = [], set()
+    for _page in range(ARCGIS_MAX_PAGES):
+        data = http_json(base + "?" + urlencode(q), timeout=60)
+        if not data or "features" not in data:
+            raise RuntimeError(f"bad ArcGIS reply from {url}")
+        got = data["features"]
+        # A service that ignores resultOffset sends the first page again.
+        keys = {_feature_key(f) for f in got}
+        if got and keys <= seen:
+            raise RuntimeError(f"ArcGIS reply from {url} truncated at {len(feats)} features "
+                               "and the service does not page")
+        seen |= keys
+        feats.extend(got)
+        if not _exceeded(data):
+            return feats
+        if not got:
+            raise RuntimeError(f"ArcGIS reply from {url} truncated at {len(feats)} features")
+        q["resultOffset"] = start + len(feats)
+    raise RuntimeError(f"ArcGIS query of {url} has more than {ARCGIS_MAX_PAGES} pages "
+                       f"({len(feats)} features so far)")
 
 
 RISK_COLORS = {"low": "#ffd400", "medium": "#ff8c00", "high": "#ff1e1e"}
@@ -116,11 +156,13 @@ def build_hotspots():
     feats = []
     now = datetime.now(timezone.utc)
     ok = 0
+    missing = []
     for path, sat in FIRMS_FILES:
         try:
             text = http_get(FIRMS + path, timeout=60).decode("utf-8", "replace")
         except Exception as e:  # noqa: BLE001
             log.warning("FIRMS %s failed: %s", sat, e)
+            missing.append(sat)
             continue
         ok += 1
         for r in csv.DictReader(io.StringIO(text)):
@@ -144,7 +186,12 @@ def build_hotspots():
                                  _color="#ff3b1f", frp=frp, age=age_h))
     if ok == 0:
         raise RuntimeError("no FIRMS file could be read")
-    return _geojson_out(fc(feats))
+    out = fc(feats)
+    if missing:
+        # Fewer satellites mean fewer passes and missed fires: say so in the
+        # layer and in status.json rather than look complete.
+        out["partial"] = f"{', '.join(missing)} unavailable"
+    return _partial_out(out)
 
 
 JOBS = [

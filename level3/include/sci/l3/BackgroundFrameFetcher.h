@@ -74,7 +74,22 @@ struct FrameFetcherConfig {
     // Empty means "same directory as this daemon's storage" (old layout).
     std::string mrms_data_dir;
 
+    // level3_config.json keys whose value above came from the command line or
+    // the environment (e.g. "thread_pool_size" from --threads). These win over
+    // the file and are never written to it; an admin API change to one of
+    // them drops it from this set, after which the new value is saved.
+    std::set<std::string> overridden_keys;
 };
+
+/// Applies the keys of a parsed level3_config.json to `config`, skipping
+/// config.overridden_keys. All or nothing: on a wrong type or shape `config`
+/// is left unchanged, `error` (if given) says which key, and false is returned.
+bool apply_config_json(const json& file, FrameFetcherConfig& config, std::string* error = nullptr);
+
+/// The level3_config.json to write for `config`. Starts from `file` (the
+/// file as last read or written, so unknown keys survive); overridden keys
+/// keep the file's value, or stay absent if the file had none.
+json config_to_json(const FrameFetcherConfig& config, const json& file);
 
 class BackgroundFrameFetcher {
 public:
@@ -102,7 +117,13 @@ public:
     FrameFetcherConfig get_config() const;
     void set_config(const FrameFetcherConfig& config);
     
+    /// Writes level3_config.json atomically (temp file + rename). Errors are
+    /// logged; the previous file is then left as it was.
     void save_config() const;
+    /// Reads level3_config.json from the working directory, or creates it when
+    /// missing. Throws std::runtime_error when the file exists but cannot be
+    /// read or parsed, leaving it untouched, so a typo can never replace the
+    /// station list with the built-in defaults.
     void load_config();
 
 private:
@@ -119,6 +140,8 @@ private:
     // ~/.aws/credentials, IAM role) unlike the anonymous S3 clients above.
     std::unique_ptr<Aws::SQS::SQSClient> sqs_client_;
     std::string base_path_;
+    // level3_config.json as last read or written (guarded by config_mutex_).
+    mutable json config_file_json_ = json::object();
     std::atomic<bool> sqs_mode_{false};
 
     std::thread discovery_thread_;
@@ -181,6 +204,8 @@ private:
 
     // SQS push-mode discovery
     void sqs_poll_loop();
+    // Asks the storage manager to apply the frame count and age limits.
+    void request_storage_cleanup();
     void poll_sqs_once();
     void delete_sqs_message(const std::string& receipt_handle);
     std::vector<DiscoveryItem> parse_s3_event_notification(const std::string& body);

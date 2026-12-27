@@ -108,6 +108,15 @@ def _geojson_out(collection):
     return {"geojson": json.dumps(collection, separators=(",", ":")).encode()}
 
 
+def _partial_out(collection):
+    """Like _geojson_out; a collection with a "partial" note (some of its
+    sources failed) also carries the note to status.json as a warning."""
+    out = _geojson_out(collection)
+    if collection.get("partial"):
+        out["warning"] = collection["partial"]
+    return out
+
+
 # ---------------------------------------------------------------- file output
 
 def write_atomic(path, data):

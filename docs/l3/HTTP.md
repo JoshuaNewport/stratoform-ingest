@@ -4,6 +4,16 @@ The `stratoform-l3` daemon provides a RESTful Admin API by default. It can be di
 
 ### Base URL: `http://127.0.0.1:13481/api/`
 
+Every `POST` must send `Content-Type: application/json` (also for
+`/api/pause` and `/api/resume`, with a body such as `{}`); other content types
+get `415`. Requests from web pages are refused (`403`) unless their origin is
+listed in `SC_ADMIN_CORS_ORIGINS`, see
+[PORTS_AND_ENV.md](../PORTS_AND_ENV.md#all-daemons). Example:
+
+```bash
+curl -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:13481/api/pause
+```
+
 ---
 
 ### Station Management
@@ -86,9 +96,8 @@ The `stratoform-l3` daemon provides a RESTful Admin API by default. It can be di
 ### Storage Management
 
 #### `POST /api/storage/path`
-- **Description**: Change the base directory where processed radar frames are stored.
-- **Body**: `{"path": "/path/to/new/storage"}`
-- **Response**: `{"success": true, "path": "/path/to/new/storage"}`
+- **Description**: Not supported. The data directory is fixed for the life of the process; restart with `--data-dir` to change it.
+- **Response**: `{"error": "Changing the data directory at runtime is not supported; ...", "path": "/current/data/dir"}`
 
 ---
 

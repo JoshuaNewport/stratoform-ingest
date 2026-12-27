@@ -29,15 +29,21 @@ launcher in `<prefix>/bin`; `deploy/systemd/stratoform-feeds.service` runs it.
 | `fire_perims`, `fire_hotspots` | 15 / 30 min | NIFC WFIGS perimeters, NASA FIRMS VIIRS 24 h |
 | `fire_incidents` | 15 min | NIFC WFIGS incident points (IRWIN): name, acres, % contained, updated time |
 | `hms_fire`, `hms_smoke` | 30 / 30 min | NOAA OSPO Hazard Mapping System: fire detections of the last 24 h (merged per 0.03° cell), smoke plumes light/medium/heavy (today's, else yesterday's) |
-| `aqi_now` | 20 min | AirNow `HourlyAQObs` (newest hour): AQI per monitor, highest pollutant |
+| `aqi_now` | 20 min | AirNow `HourlyAQObs` (newest hour, at most 3 h back, else the job fails): AQI per monitor, highest pollutant |
 | `aqi_forecast` | 60 min | AirNow `reportingarea.dat`: forecast category / AQI per reporting area and day |
-| `uv` | 30 min (each city once a day) | EPA Envirofacts hourly UV index forecast (NOAA CPC / EPA) for the US AirNow reporting-area cities; one request a second, rate limit respected, cache in `cache/uv_cities.json` |
+| `uv` | 30 min (each city once a day) | EPA Envirofacts hourly UV index forecast (NOAA CPC / EPA) for the US AirNow reporting-area cities; one request a second, rate limit respected, cache in `cache/uv_cities.json`. A city is published only while its forecast is for its local today; the job fails when most of a run's requests fail |
 | `glm` | 1 min | GOES-19 / GOES-18 GLM flashes with times and footprint size, one file per UTC hour for the last 24 h (see below; public S3) |
 | `swpc_ovation`, `swpc_rtsw`, `swpc_kp` | 5 / 2 / 30 min | NOAA SWPC: OVATION aurora forecast (+ history of every forecast time, last 6 h), real-time solar wind and IMF (last 2 h), planetary Kp forecast (see below). `--only swpc` runs all three |
 | `cwa`, `fire_zones` | daily (file kept 30 days) | NWS AWIPS shapefiles |
 | `verify` | 20 min | Model verification for the app's "model trust": AWC METAR cache (aviationweather.gov, keyless) against the stratoform-models runs on disk (see below) |
 
 A failed job keeps its last good output and is retried within two minutes.
+A job that succeeds with some of its sources missing (`fire_hotspots` with a
+FIRMS satellite down, `hms_fire` without yesterday's file) says so in a
+`"partial"` note on the collection and a `warning` in `status.json`. `hms_fire`
+fails once today's HMS file is still missing at 08Z. ArcGIS queries (WFIGS,
+NWPS, NHC) page past the services' record limit (2000 for WFIGS) and fail
+rather than return a truncated list.
 
 Gridded smoke is not here: stratoform-models writes HRRR `smoke` (near-surface
 MASSDEN) and `smokecol` (COLMD) as .RDA. The data server answers
