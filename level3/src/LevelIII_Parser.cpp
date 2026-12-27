@@ -1009,10 +1009,13 @@ std::string Parser::FormatTimestamp(uint16_t volume_scan_date, uint32_t volume_s
     
     std::time_t epoch_seconds = NEXRAD_EPOCH_SECONDS + (days_since_epoch * 86400) + seconds_of_day;
     
-    struct tm* tm_info = std::gmtime(&epoch_seconds);
+    // gmtime_r: the parser runs on many fetch threads at once and gmtime's
+    // shared static tm could be overwritten mid-format.
+    struct tm tm_info{};
+    if (gmtime_r(&epoch_seconds, &tm_info) == nullptr) return std::string();
     
     char buffer[32];
-    std::strftime(buffer, sizeof(buffer), "%Y%m%d_%H%M%S", tm_info);
+    std::strftime(buffer, sizeof(buffer), "%Y%m%d_%H%M%S", &tm_info);
     
     return std::string(buffer);
 }
