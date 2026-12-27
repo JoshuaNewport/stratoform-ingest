@@ -59,9 +59,9 @@ F000-F384 by default (129 frames; 65 with `--gfs-step 6`). The newest run is
 kept, plus the previous one until the newest is complete. GFS passes run at
 least every 10 minutes. Keep `"hourStep": 6` on the GFS model in the app's
 `models.json` whatever the step: the app reads it to pick 6-hour precipitation
-(`qpf06`; GFS has no `qpf01`) for the point card. It also uses it to count a
-run's expected frames, so with the 3-hour step a GFS run is reported complete
-once it has 65 frames.
+(`qpf06`; GFS has no `qpf01`) for the point card. The app counts a run's
+expected frames from the hours `/api/index` lists, so either step is reported
+complete only when the run has every hour.
 
 ## Layout
 

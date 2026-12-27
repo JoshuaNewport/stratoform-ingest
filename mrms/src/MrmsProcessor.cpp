@@ -138,15 +138,6 @@ constexpr size_t kProfileLevelCount = sizeof(kProfileLevels) / sizeof(kProfileLe
 constexpr long kParamTmp2m = 167;
 constexpr long kParamDpt2m = 168;
 constexpr long kParamTmpPressure = 130;
-// Real HRRR 850 and 700 mb winds, fetched with the temperature profile. Their
-// layer mean is the steering wind that carries falling precipitation away from
-// where the radar beam sampled it; single-site precip type corrects for that.
-constexpr long kParamUWind = 131;
-constexpr long kParamVWind = 132;
-constexpr int kSteeringLevels[] = {850, 700};
-constexpr double kSteeringGridStepDeg = 0.1;
-constexpr size_t kRangeUWindBase = 100;
-constexpr size_t kRangeVWindBase = 200;
 constexpr long kParamHrrrSnow = 260032;
 // HRRR surface orography ("orog") from the same NOMADS subset response. It is
 // real model terrain height in metres, used only to compare METAR station
@@ -275,18 +266,6 @@ struct HrrrProfile {
     // above ground, which is the old sea-level behaviour.
     std::vector<uint8_t> firstLevelAboveGround;
 
-    // Earth-relative 850-700 mb mean wind (m/s) on a coarse grid covering the
-    // same domain. Optional: the type product works without it.
-    struct SteeringWind {
-        long nlat = 0;
-        long nlon = 0;
-        double latMax = 0.0;
-        double lonWest = 0.0;  // same 0..360 space as the MRMS grid
-        double stepDeg = 0.0;
-        std::vector<float> u;
-        std::vector<float> v;
-        bool valid = false;
-    } wind;
 
     bool valid() const {
         if (!has2m || !has2mDew || t2mC.empty() ||
@@ -1428,16 +1407,6 @@ bool parseHrrrProfileRanges(const std::string& inventory,
                     break;
                 }
             }
-        } else if (fields[3] == "UGRD" || fields[3] == "VGRD") {
-            const size_t base =
-                fields[3] == "UGRD" ? kRangeUWindBase : kRangeVWindBase;
-            for (size_t w = 0; w < std::size(kSteeringLevels); ++w) {
-                if (fields[4] == std::to_string(kSteeringLevels[w]) + " mb") {
-                    levelIndex = base + w;
-                    matched = true;
-                    break;
-                }
-            }
         }
         if (!matched) continue;
 
@@ -1462,204 +1431,13 @@ bool parseHrrrProfileRanges(const std::string& inventory,
                                                const HrrrByteRange& b) {
         return a.start < b.start;
     });
-    // All nine temperature levels are required; the steering winds are
-    // optional and are dropped unless every component/level is present.
-    size_t tempRanges = 0;
-    size_t windRanges = 0;
+    // All nine temperature levels are required.
     std::set<size_t> seen;
     for (const HrrrByteRange& range : ranges) {
         if (!seen.insert(range.levelIndex).second) return false;
-        if (range.levelIndex < kProfileLevelCount) {
-            ++tempRanges;
-        } else {
-            ++windRanges;
-        }
     }
-    if (tempRanges != kProfileLevelCount) return false;
-    if (windRanges != 2 * std::size(kSteeringLevels)) {
-        ranges.erase(std::remove_if(ranges.begin(), ranges.end(),
-                                    [](const HrrrByteRange& range) {
-                                        return range.levelIndex >=
-                                               kProfileLevelCount;
-                                    }),
-                     ranges.end());
-    }
+    if (ranges.size() != kProfileLevelCount) return false;
     return true;
-}
-
-// Decode the real HRRR 850/700 mb U and V winds into a coarse earth-relative
-// layer-mean grid. HRRR pressure winds are grid-relative on its Lambert
-// conformal grid, so each point is rotated by cone * (lon - LoV).
-void decodeHrrrSteeringWind(const std::string& grib, const GribGrid& grid,
-                            const std::string& validTimestamp,
-                            HrrrProfile::SteeringWind& out) {
-    out = HrrrProfile::SteeringWind{};
-    std::time_t wantValid = 0;
-    if (!parseTimestamp(validTimestamp, wantValid)) return;
-    const double latSpan = grid.latFirst - grid.latLast;
-    const double lonSpan = grid.lonLast - grid.lonFirst;
-    out.stepDeg = kSteeringGridStepDeg;
-    out.latMax = grid.latFirst;
-    out.lonWest = grid.lonFirst;
-    out.nlat = static_cast<long>(std::ceil(latSpan / out.stepDeg)) + 1;
-    out.nlon = static_cast<long>(std::ceil(lonSpan / out.stepDeg)) + 1;
-    if (out.nlat < 2 || out.nlon < 2 || out.nlat > 4000 || out.nlon > 8000) {
-        out = HrrrProfile::SteeringWind{};
-        return;
-    }
-    const size_t cells = static_cast<size_t>(out.nlat) * static_cast<size_t>(out.nlon);
-    // Accumulate per level so the layer mean weights 850 and 700 equally.
-    std::array<std::vector<double>, 2> sumU;
-    std::array<std::vector<double>, 2> sumV;
-    std::array<std::vector<uint32_t>, 2> countU;
-    std::array<std::vector<uint32_t>, 2> countV;
-    for (size_t w = 0; w < 2; ++w) {
-        sumU[w].assign(cells, 0.0);
-        sumV[w].assign(cells, 0.0);
-        countU[w].assign(cells, 0);
-        countV[w].assign(cells, 0);
-    }
-    const bool lon360 = grid.lonFirst > 180.0 || grid.lonLast > 180.0;
-
-    // U and V must be combined point by point before rotation. Each component
-    // is held only until its partner at the same level arrives, then the pair
-    // is accumulated and released, so at most two decoded fields are in memory.
-    struct Component {
-        std::vector<double> lats, lons, values;
-        double cone = 0.0;
-        double lovDeg = 0.0;
-        bool gridRelative = false;
-        bool present = false;
-    };
-    std::array<Component, 2> uComp;
-    std::array<Component, 2> vComp;
-    size_t levelsDecoded = 0;
-    bool anyRotated = false;
-
-    auto accumulateLevel = [&](size_t w) {
-        Component& u = uComp[w];
-        Component& v = vComp[w];
-        if (u.values.size() == v.values.size()) {
-            ++levelsDecoded;
-            if (u.gridRelative) anyRotated = true;
-            for (size_t i = 0; i < u.values.size(); ++i) {
-                const double ug = u.values[i];
-                const double vg = v.values[i];
-                if (!std::isfinite(ug) || !std::isfinite(vg) ||
-                    std::abs(ug) > 150.0 || std::abs(vg) > 150.0) {
-                    continue;
-                }
-                double ue = ug;
-                double ve = vg;
-                if (u.gridRelative) {
-                    double dLon = u.lons[i] - u.lovDeg;
-                    while (dLon > 180.0) dLon -= 360.0;
-                    while (dLon < -180.0) dLon += 360.0;
-                    const double angle = u.cone * dLon * M_PI / 180.0;
-                    const double c = std::cos(angle);
-                    const double s = std::sin(angle);
-                    ue = c * ug + s * vg;
-                    ve = -s * ug + c * vg;
-                }
-                double lon = u.lons[i];
-                if (lon360 && lon < 0.0) lon += 360.0;
-                if (!lon360 && lon > 180.0) lon -= 360.0;
-                const long col = std::lround((lon - out.lonWest) / out.stepDeg);
-                const long row = std::lround((out.latMax - u.lats[i]) / out.stepDeg);
-                if (col < 0 || row < 0 || col >= out.nlon || row >= out.nlat) {
-                    continue;
-                }
-                const size_t index =
-                    static_cast<size_t>(row) * static_cast<size_t>(out.nlon) +
-                    static_cast<size_t>(col);
-                sumU[w][index] += ue;
-                sumV[w][index] += ve;
-                ++countU[w][index];
-                ++countV[w][index];
-            }
-        }
-        u = Component{};
-        v = Component{};
-    };
-
-    forEachGribMessage(grib, [&](codes_handle* handle) {
-        long paramId = 0;
-        long level = 0;
-        if (!getLongValue(handle, "paramId", paramId) ||
-            (paramId != kParamUWind && paramId != kParamVWind) ||
-            !getLongValue(handle, "level", level)) {
-            return true;
-        }
-        size_t w = 0;
-        for (; w < std::size(kSteeringLevels); ++w) {
-            if (level == kSteeringLevels[w]) break;
-        }
-        if (w >= std::size(kSteeringLevels)) return true;
-        std::time_t valid = 0;
-        if (!gribValidity(handle, valid) || valid != wantValid) return true;
-        long ni = 0;
-        long nj = 0;
-        if (!getLongValue(handle, "Ni", ni) || !getLongValue(handle, "Nj", nj) ||
-            ni <= 0 || nj <= 0) {
-            return true;
-        }
-        Component& comp = paramId == kParamUWind ? uComp[w] : vComp[w];
-        const size_t points = static_cast<size_t>(ni) * static_cast<size_t>(nj);
-        comp.lats.resize(points);
-        comp.lons.resize(points);
-        comp.values.resize(points);
-        if (codes_grib_get_data(handle, comp.lats.data(), comp.lons.data(),
-                                comp.values.data()) != 0) {
-            comp = Component{};
-            return true;
-        }
-        long relative = 0;
-        comp.gridRelative =
-            getLongValue(handle, "uvRelativeToGrid", relative) && relative != 0;
-        double latin1 = 0.0;
-        double lov = 0.0;
-        if (getDoubleValue(handle, "Latin1InDegrees", latin1) &&
-            getDoubleValue(handle, "LoVInDegrees", lov)) {
-            comp.cone = std::sin(latin1 * M_PI / 180.0);
-            comp.lovDeg = lov;
-        } else if (comp.gridRelative) {
-            // Cannot rotate without the projection; do not use this field.
-            comp = Component{};
-            return true;
-        }
-        comp.present = true;
-        if (uComp[w].present && vComp[w].present) accumulateLevel(w);
-        return true;
-    });
-
-    if (levelsDecoded != std::size(kSteeringLevels)) {
-        logInfo("HRRR steering wind unavailable (levels decoded=" +
-                std::to_string(levelsDecoded) + ")");
-        out = HrrrProfile::SteeringWind{};
-        return;
-    }
-    out.u.assign(cells, std::numeric_limits<float>::quiet_NaN());
-    out.v.assign(cells, std::numeric_limits<float>::quiet_NaN());
-    size_t filled = 0;
-    for (size_t i = 0; i < cells; ++i) {
-        double u = 0.0;
-        double v = 0.0;
-        size_t used = 0;
-        for (size_t w = 0; w < std::size(kSteeringLevels); ++w) {
-            if (countU[w][i] == 0) continue;
-            u += sumU[w][i] / countU[w][i];
-            v += sumV[w][i] / countV[w][i];
-            ++used;
-        }
-        if (used == 0) continue;
-        out.u[i] = static_cast<float>(u / used);
-        out.v[i] = static_cast<float>(v / used);
-        ++filled;
-    }
-    out.valid = filled > 0;
-    logInfo("HRRR steering wind 850-700mb valid=" + validTimestamp + " cells=" +
-            std::to_string(filled) + "/" + std::to_string(cells) +
-            (anyRotated ? " rotated-from-grid" : " earth-relative"));
 }
 
 // Decode the nine real HRRR pressure-level temperatures (1000..700 mb) that
@@ -1866,7 +1644,6 @@ bool fetchHrrrTemperatureProfile(const GribGrid& grid, std::time_t target,
         HrrrProfile candidate = out;
         if (!decodeHrrrPressureProfile(grib, grid, target, candidate)) continue;
         if (!candidate.valid()) continue;
-        decodeHrrrSteeringWind(grib, grid, candidate.timestamp, candidate.wind);
         out = std::move(candidate);
         return true;
     }
@@ -4964,66 +4741,6 @@ void writeMetarHoldout(const Options& options, const MetarTypeGrid& metar,
     if (ec) logError("Failed to publish " + finalPath.string());
 }
 
-// Publish the HRRR steering wind beside the full-domain precip-type grid, so
-// the single-site fetcher can trace where precipitation seen aloft lands. Two
-// 8-bit grid frames, level = round(2 * m/s) + 128 (0.5 m/s steps, +-63 m/s);
-// level 1 means no data. They live in the timestamp directory and are removed
-// with it.
-void writeSteeringWind(const Options& options,
-                       const HrrrProfile::SteeringWind& wind,
-                       const std::string& timestamp) {
-    if (!wind.valid || wind.u.size() != wind.v.size() || wind.u.empty()) return;
-    const fs::path dir = options.dataDir / kStation / "mrms" /
-                         kPrecipFullSpec.id / timestamp;
-    for (int component = 0; component < 2; ++component) {
-        const std::vector<float>& values = component == 0 ? wind.u : wind.v;
-        ModelFrame frame;
-        frame.station_id = kStation;
-        frame.product_code = kPrecipFullSpec.productCode;
-        frame.product_name = component == 0 ? "steering_wind_u" : "steering_wind_v";
-        frame.timestamp = timestamp;
-        frame.center_lat = static_cast<float>(options.centerLat);
-        frame.center_lon = static_cast<float>(options.centerLon);
-        frame.nlat = static_cast<uint16_t>(wind.nlat);
-        frame.nlon = static_cast<uint16_t>(wind.nlon);
-        frame.lat_spacing = static_cast<float>(wind.stepDeg);
-        frame.lon_spacing = static_cast<float>(wind.stepDeg);
-        frame.lat_max = static_cast<float>(wind.latMax);
-        frame.lat_min = static_cast<float>(
-            wind.latMax - (static_cast<double>(wind.nlat) - 1.0) * wind.stepDeg);
-        frame.lon_min = static_cast<float>(normalizeLon(wind.lonWest));
-        frame.lon_max = static_cast<float>(normalizeLon(
-            wind.lonWest + (static_cast<double>(wind.nlon) - 1.0) * wind.stepDeg));
-        frame.level_mb = 775.0f;
-        frame.qmin = -64.0f;
-        frame.qmax = 63.5f;
-        frame.storage_bits = 8;
-        frame.data.assign(values.size(), 1);
-        for (size_t i = 0; i < values.size(); ++i) {
-            if (!std::isfinite(values[i])) continue;
-            frame.data[i] = static_cast<uint16_t>(std::clamp(
-                std::lround(values[i] * 2.0f) + 128L, 2L, 255L));
-        }
-        const fs::path finalPath =
-            dir / (component == 0 ? "steering_u.wind" : "steering_v.wind");
-        const fs::path tempPath = fs::path(finalPath.string() + ".tmp");
-        if (!RdaWriter::Write(tempPath.string(), frame)) {
-            logError("Failed to write steering wind " + finalPath.string());
-            std::error_code rmEc;
-            fs::remove(tempPath, rmEc);
-            return;
-        }
-        std::error_code ec;
-        fs::rename(tempPath, finalPath, ec);
-        if (ec) {
-            logError("Failed to publish steering wind " + finalPath.string());
-            return;
-        }
-    }
-    logInfo("Wrote steering wind " + timestamp + " " +
-            std::to_string(wind.nlon) + "x" + std::to_string(wind.nlat));
-}
-
 // ---------------------------------------------------------------------------
 // MRMS analysis products: hail (MESH), rotation tracks, echo tops and QPE.
 // Each is the newest grid of its MRMS product, kept on the native grid's
@@ -5350,8 +5067,6 @@ bool runCycle(const Options& options, sqlite3*& db) {
                                            &reflectivityData.timestamp);
         ok = fullOk && ok;
         if (fullOk) {
-            writeSteeringWind(options, hrrrProfile.wind,
-                              reflectivityData.timestamp);
             if (metarReady) {
                 writeMetarHoldout(options, metarTypes, precipData.grid,
                                   fullResolved, reflectivityData.timestamp);
