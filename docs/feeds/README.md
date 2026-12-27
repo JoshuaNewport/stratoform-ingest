@@ -98,7 +98,11 @@ feeds/
 radius in zoom-0 map pixels. Flashes east of 105°W come from GOES-19, west of
 it from GOES-18. Each run adds the GLM files that appeared since the last one
 (`keys` lists those already in) to the hour they belong to; nothing is kept in
-memory. An hour is `"complete"` once it holds every file the buckets list. An
+memory. An hour is `"complete"` once each satellite has listed nearly a full hour (170
+of its 180 files) and every listed file is in; a lagging GOES-West bucket keeps
+the hour open. Three hours after the hour it is final with what the buckets
+hold, `"sats"` gives the files per satellite and `"short"` names one that fell
+short (also logged). An
 hour missing from the window (after a restart) is downloaded, three hours per
 run, about 70 MB each; older hours are deleted.
 
