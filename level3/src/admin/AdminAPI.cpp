@@ -252,25 +252,18 @@ json AdminAPI::handle_post_resume() {
     return json{{"success", true}, {"status", "resumed"}};
 }
 
-json AdminAPI::handle_post_storage_path(const std::string& body) {
+json AdminAPI::handle_post_storage_path(const std::string&) {
+    // Changing the data directory at runtime only swapped the path string:
+    // new frames went to the new directory (with no .owner claim and no
+    // retention there) while index.db rows were still written to the old
+    // root, so the server listed files that were not where it looked. The
+    // data directory is fixed for the life of the process.
     if (!storage_) return json{{"error", "Storage manager not initialized"}};
-    
-    try {
-        auto data = json::parse(body);
-        std::string new_path = data.value("path", "");
-        
-        if (new_path.empty()) {
-            return json{{"error", "Path is required"}};
-        }
-        
-        storage_->set_base_path(new_path);
-        return json{
-            {"success", true},
-            {"path", storage_->get_base_path()}
-        };
-    } catch (const std::exception& e) {
-        return json{{"error", e.what()}};
-    }
+    return json{
+        {"error", "Changing the data directory at runtime is not supported; "
+                  "restart stratoform-l3 with --data-dir"},
+        {"path", storage_->get_base_path()}
+    };
 }
 
 } // namespace sci::l3
