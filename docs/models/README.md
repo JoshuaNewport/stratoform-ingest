@@ -13,9 +13,8 @@ maps them onto a regular latitude/longitude grid and writes one Cartesian
 frame per product (16-bit for CAPE, CIN, helicity, precipitation and its rate,
 smoke, lightning, snow depth, pressure and
 the like, 8-bit otherwise). HRRR and RRFS: their Lambert conformal grids
-reprojected (bilinear, 0.04°) over CONUS. GFS: its own 0.25° points over
-0-75°N, 180-20°W (North America, the eastern Pacific and the Atlantic
-hurricane basin). GEFS: its 0.25° (and, for the levels only there, 0.5°)
+reprojected (bilinear, 0.04°) over CONUS. GFS: its own 0.25° points over the
+whole globe (1440x721 cells). GEFS: its 0.25° (and, for the levels only there, 0.5°)
 points. No GRIB is kept on disk.
 
 A product whose field a model's files do not carry is never listed: the
@@ -41,7 +40,7 @@ build/release/bin/stratoform-models --once --models rrfs --data-dir /tmp/models
 --keep-runs N         Newest runs kept (default 3), plus the newest 00/06/12/18z run
 --grid-step DEG       HRRR output grid step (default 0.04)
 --gfs-max-fh N        Last GFS forecast hour (default 384)
---gfs-step N          Hours between GFS frames, 3 or 6 (default 6)
+--gfs-step N          Hours between GFS frames, 3 or 6 (default 3)
 --threads N           Parallel byte-range downloads (default 8)
 --nomads-only         Skip the AWS buckets (or SC_MODELS_NOMADS_ONLY=1)
 --products LIST       Only these product ids, e.g. snow06,frzr06 (testing)
@@ -55,11 +54,14 @@ the 00/06/12/18z run before it stays until the new one has all 49 hours, so a
 in testing, nearly all of it download.
 
 GFS (runs at 00/06/12/18z, out about 3.5-5 h later): a pass works on the
-newest run and, until it has every hour, the one before it. Frames every 6 h
-F000-F384 (65 frames, about 40 s each). The newest run is kept, plus the
-previous one until the newest is complete. GFS passes run at least every 10
-minutes. The app's GFS entry expects the 6-hour step; with `--gfs-step 3` set
-`"hourStep": 3` on the GFS model in the app's `models.json`.
+newest run and, until it has every hour, the one before it. Frames every 3 h
+F000-F384 by default (129 frames; 65 with `--gfs-step 6`). The newest run is
+kept, plus the previous one until the newest is complete. GFS passes run at
+least every 10 minutes. Keep `"hourStep": 6` on the GFS model in the app's
+`models.json` whatever the step: the app reads it to pick 6-hour precipitation
+(`qpf06`; GFS has no `qpf01`) for the point card. It also uses it to count a
+run's expected frames, so with the 3-hour step a GFS run is reported complete
+once it has 65 frames.
 
 ## Layout
 
@@ -155,7 +157,7 @@ Products with an hourly maximum or an accumulation have no F00.
 
 Same ids, units and meaning as the HRRR products of the same name; codes
 3101-3148. Accumulations, maxima, minima and averages cover the last 6 hours,
-have no F000 and are written only on 6-hour marks: with `--gfs-step 3` the
+have no F000 and are written only on 6-hour marks: with the default 3-hour step the
 files in between (F003, F009, ...) hold 3-hour buckets ("6-9 hour max fcst"),
 which are not used.
 
@@ -217,6 +219,10 @@ runs and ~2 GB for a F00-F48 run, so 4-6 GB in all (more while a new 48 h run
 comes in beside the previous one). Each hour downloads about 50 MB of GRIB
 byte ranges.
 
-GFS: about 10 MB per frame (641x301 cells, 48 products), ~650 MB per
-F000-F384 run, at most two runs on disk. A frame took about 40 s to download and
-write in testing, so a full run takes about 45 minutes.
+GFS: the global grid makes it the largest model on disk. Measured on
+2026-12-27 with the defaults (global 0.25° grid, 3-hour step, 138 products):
+about 7.4 GB and 17,600 files per F000-F384 run, about 57 MB per frame hour
+for all products. Two runs are on disk while a new one comes in, so plan for
+about 15 GB. `--gfs-step 6` halves this (65 frames, about 3.7 GB per run);
+`--gfs-max-fh` shortens the run. A frame took about 40 s to download and write
+in testing.
