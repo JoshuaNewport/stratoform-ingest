@@ -8,6 +8,7 @@
 #include "sci/l3/BufferPool.h"
 #include "sci/l3/RdaReader.h"
 #include "sci/l3/RdaWriter.h"
+#include "sci/l3/DiscoveryKeyState.h"
 #include "sci/l3/PrecipTypeSampling.h"
 #include "sci/aws/S3.h"
 #include <aws/sqs/model/ReceiveMessageRequest.h>
@@ -947,13 +948,16 @@ std::pair<size_t, size_t> BackgroundFrameFetcher::refresh() {
             std::string station_product = station + "_" + product;
 
             std::chrono::system_clock::time_point newest;
-            auto [s2, n2, t2, newest2] = list_objects(station, product, today_midnight);
+            // Decided once for both days: a start just after midnight takes
+            // the latest key of each day, not two hours of yesterday's keys.
+            const bool first_listing = is_first_listing(station_product);
+            auto [s2, n2, t2, newest2] = list_objects(station, product, today_midnight, first_listing);
             all_new.fetch_add(n2);
             all_total.fetch_add(t2);
             newest = newest2;
 
             if (within_midnight_grace) {
-                auto [s1, n1, t1, newest1] = list_objects(station, product, yesterday_midnight);
+                auto [s1, n1, t1, newest1] = list_objects(station, product, yesterday_midnight, first_listing);
                 all_new.fetch_add(n1);
                 all_total.fetch_add(t1);
                 if (newest1 > newest) newest = newest1;
@@ -1000,7 +1004,8 @@ std::pair<size_t, size_t> BackgroundFrameFetcher::refresh() {
 std::tuple<bool, size_t, size_t, std::chrono::system_clock::time_point> BackgroundFrameFetcher::list_objects(
     const std::string& station, 
     const std::string& product, 
-    std::chrono::system_clock::time_point date) {
+    std::chrono::system_clock::time_point date,
+    bool first_listing) {
     
     std::string prefix = get_prefix(station, product, date);
     log_info("Listing objects with prefix '" + prefix + "'");
@@ -1081,7 +1086,12 @@ std::tuple<bool, size_t, size_t, std::chrono::system_clock::time_point> Backgrou
             // "Latest only" exists to avoid a cold-start flood. Once a product
             // has history, every new key must be kept: two volumes (or a SAILS
             // cut) can land between polls, and StartAfter never revisits them.
-            const bool cold_start = product_cache.empty();
+            // Cold means the first listing since the process started, not an
+            // empty cache: the cache is pruned to the lookback window, so a
+            // sparse product (NTV, NMD, DU3, ...) quiet for longer than that
+            // would otherwise drop all but the newest of the next keys.
+            const bool cold_start = first_listing;
+            listed_once_.insert(station_product);
             const bool take_latest_only = latest_only && cold_start;
             
             for (const auto& obj : objects) {
@@ -1149,7 +1159,18 @@ std::tuple<bool, size_t, size_t, std::chrono::system_clock::time_point> Backgrou
         // Remember the newest key for this day so the next scan can StartAfter it.
         if (!objects.empty()) {
             std::lock_guard<std::mutex> lock(objects_mutex_);
-            last_key_by_prefix_[station_product][date_key] = objects.back().key;
+            auto& by_day = last_key_by_prefix_[station_product];
+            by_day[date_key] = objects.back().key;
+            keepNewestDays(by_day, 2);
+        }
+
+        // Keys older than the lookback are never listed again: forget them.
+        {
+            const std::time_t cutoff = std::chrono::system_clock::to_time_t(
+                std::chrono::system_clock::now() - std::chrono::hours(lookback_hours + 1));
+            std::lock_guard<std::mutex> lock(stats_mutex_);
+            auto it = processed_keys_.find(station_product);
+            if (it != processed_keys_.end()) pruneKeysBefore(it->second, cutoff);
         }
 
         for (const auto& item : to_process) {
@@ -1231,6 +1252,11 @@ std::string BackgroundFrameFetcher::ExtractTimestampFromKey(const std::string& k
         return result;
     }
     return "";
+}
+
+bool BackgroundFrameFetcher::is_first_listing(const std::string& station_product) const {
+    std::lock_guard<std::mutex> lock(objects_mutex_);
+    return listed_once_.count(station_product) == 0;
 }
 
 bool BackgroundFrameFetcher::already_processed(const std::string& station_product,
