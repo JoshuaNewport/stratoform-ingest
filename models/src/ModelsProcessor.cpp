@@ -898,7 +898,7 @@ struct Options {
     int keepRuns = 3;           // HRRR: newest hourly runs, plus the newest 00/06/12/18z run
     double gridStepDeg = 0.04;  // HRRR output grid: ~3.3-4.4 km, about its 3 km
     int gfsMaxForecastHour = 384;
-    int gfsStep = 3;            // GFS forecast hours every 6 h
+    int gfsStep = 3;            // hours between GFS frames: 3 or 6 (--gfs-step)
     int downloadThreads = 8;
     bool nomadsOnly = false;
     std::set<std::string> products;   // empty: every product (--products limits, for testing)
