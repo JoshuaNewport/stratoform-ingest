@@ -165,9 +165,10 @@ private:
     // Cache of objects discovered (exactly like scwx)
     // station_product -> Map of TimePoint -> ObjectRecord
     std::map<std::string, std::map<std::chrono::system_clock::time_point, ObjectRecord>> objects_;
-    std::map<std::string, std::set<std::chrono::system_clock::time_point>> object_dates_;
-    std::map<std::string, std::chrono::system_clock::time_point> refresh_date_;
-    // station_product -> date prefix -> last key seen for that day (drives S3 StartAfter)
+    // station_product pairs listed successfully since start (cold-start test).
+    std::set<std::string> listed_once_;
+    // station_product -> date prefix -> last key seen for that day (drives S3 StartAfter).
+    // Only today's and yesterday's are kept.
     std::map<std::string, std::map<std::string, std::string>> last_key_by_prefix_;
     mutable std::mutex objects_mutex_;
 
@@ -188,6 +189,8 @@ private:
     // station_product -> keys already handled. A set, not a high-water mark:
     // catch-up and SQS deliver keys out of order across worker threads, and a
     // high-water mark silently dropped every older frame that finished late.
+    // Polling prunes it to the lookback window (pruneKeysBefore); the count
+    // cap bounds SQS mode.
     std::map<std::string, std::set<std::string>> processed_keys_;
     static constexpr size_t kProcessedKeysPerProduct = 512;
     bool already_processed(const std::string& station_product, const std::string& key) const;
@@ -200,7 +203,11 @@ private:
     void discovery_loop();
     std::pair<size_t, size_t> refresh();
     std::tuple<bool, size_t, size_t, std::chrono::system_clock::time_point>
-        list_objects(const std::string& station, const std::string& product, std::chrono::system_clock::time_point date);
+        list_objects(const std::string& station, const std::string& product, std::chrono::system_clock::time_point date,
+                     bool first_listing);
+    // True until the first successful listing of this station_product since
+    // the process started (guarded by objects_mutex_).
+    bool is_first_listing(const std::string& station_product) const;
 
     // SQS push-mode discovery
     void sqs_poll_loop();
