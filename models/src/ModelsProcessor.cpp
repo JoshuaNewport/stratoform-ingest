@@ -27,6 +27,7 @@
 #include "sci/models/ModelsProcessor.h"
 #include "sci/models/WindRotation.h"
 #include "sci/models/IdxPeriod.h"
+#include "sci/models/LatLonWrap.h"
 #include "sci/core/DataRoot.h"
 #include "sci/core/Retention.h"
 #include "sci/l3/LevelIII_Types.h"
@@ -1349,10 +1350,9 @@ std::shared_ptr<const Mapping> mappingFor(const SourceGrid& g, const OutputGrid&
             const double lon = m->out.lonMin + c * step;
             double i, j;
             if (g.latlon) {
-                double dl = lon - g.lon1;
-                while (dl < 0) dl += 360;
-                while (dl >= 360) dl -= 360;
-                i = dl / g.di;
+                // Global grids wrap: a longitude between the last column and
+                // the first lies in [nx-1, nx) (LatLonWrap.h).
+                i = sci::models::latLonColumn(lon, g.lon1, g.di, g.nx);
                 j = g.scanning == 64 ? (lat - g.lat1) / g.dj : (g.lat1 - lat) / g.dj;
             } else {
                 double x, y;
@@ -1361,7 +1361,8 @@ std::shared_ptr<const Mapping> mappingFor(const SourceGrid& g, const OutputGrid&
                 // scanning 64: rows run south to north from the first point.
                 j = g.scanning == 64 ? (y - y0) / g.dy : (y0 - y) / g.dy;
             }
-            if (i < 0 || j < 0 || i > g.nx - 1 || j > g.ny - 1) continue;
+            const double iMax = g.latlon && sci::models::wrapsGlobally(g.nx, g.di) ? g.nx : g.nx - 1;
+            if (i < 0 || j < 0 || i > iMax || j > g.ny - 1) continue;
             const size_t k = static_cast<size_t>(r) * m->out.nlon + c;
             m->fi[k] = static_cast<float>(i);
             m->fj[k] = static_cast<float>(j);
@@ -1380,14 +1381,16 @@ std::shared_ptr<const Mapping> mappingFor(const SourceGrid& g, const OutputGrid&
 
 double bilinear(const Message& msg, float fi, float fj) {
     const long nx = msg.grid.nx;
+    // On a global lat/lon grid the column east of the last one is the first.
+    const bool wrap = msg.grid.latlon && sci::models::wrapsGlobally(nx, msg.grid.di);
     const long i0 = static_cast<long>(fi), j0 = static_cast<long>(fj);
-    const long i1 = std::min(i0 + 1, nx - 1), j1 = std::min(j0 + 1, msg.grid.ny - 1);
+    const long i1 = sci::models::nextColumn(i0, nx, wrap), j1 = std::min(j0 + 1, msg.grid.ny - 1);
     const double a = fi - i0, b = fj - j0;
     const double v00 = msg.values[j0 * nx + i0], v10 = msg.values[j0 * nx + i1];
     const double v01 = msg.values[j1 * nx + i0], v11 = msg.values[j1 * nx + i1];
     if (std::isnan(v00) || std::isnan(v10) || std::isnan(v01) || std::isnan(v11)) {
         // Edge of the data: nearest cell.
-        return msg.values[std::lround(fj) * nx + std::lround(fi)];
+        return msg.values[std::lround(fj) * nx + sci::models::nearestColumn(fi, nx, wrap)];
     }
     return (v00 * (1 - a) + v10 * a) * (1 - b) + (v01 * (1 - a) + v11 * a) * b;
 }
