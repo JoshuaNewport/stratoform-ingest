@@ -80,7 +80,8 @@ static QuantRange GetQuantRange(int16_t product_code) {
     return {-33.0f, 94.5f};
 }
 
-bool RdaWriter::Write(const std::string& filename, const RadarFrame& frame) {
+bool RdaWriter::Write(const std::string& filename, const RadarFrame& frame,
+                      const std::string& product) {
     if (frame.ray_count == 0 || frame.gate_count == 0 || frame.data.empty()) {
         return false;
     }
@@ -133,7 +134,7 @@ bool RdaWriter::Write(const std::string& filename, const RadarFrame& frame) {
     uint32_t valid_data_size = (frame.storage_bits == 16) ? valid_count * 2 : valid_count;
 
     // 2. Create Metadata JSON
-    std::string metadata = CreateMetadataJson(frame, valid_count);
+    std::string metadata = CreateMetadataJson(frame, valid_count, product);
     uint32_t metadata_size = static_cast<uint32_t>(metadata.size());
 
     // 3. Prepare full buffer for compression
@@ -167,10 +168,13 @@ bool RdaWriter::Write(const std::string& filename, const RadarFrame& frame) {
 bool RdaWriter::WriteFeature(const std::string& filename, const FeatureFrame& frame) {
     using json = nlohmann::json;
 
+    // "p" is the product (storage category, e.g. "mesocyclone") as in every
+    // other frame; the AWIPS id the frame came from (e.g. "NMD") is "awips".
     json metadata = {
         {"s", frame.station_id},
         {"pc", frame.product_code},
-        {"p", frame.product_name},
+        {"p", GetProductStorageCategory(frame.product_code)},
+        {"awips", frame.product_name},
         {"t", frame.timestamp},
         {"e", frame.elevation},
         {"f", "v"},
@@ -220,7 +224,8 @@ bool RdaWriter::WriteFeature(const std::string& filename, const FeatureFrame& fr
     return closed && written == static_cast<int>(full_buffer.size());
 }
 
-std::string RdaWriter::CreateMetadataJson(const RadarFrame& frame, uint32_t valid_count) {
+std::string RdaWriter::CreateMetadataJson(const RadarFrame& frame, uint32_t valid_count,
+                                          const std::string& product) {
     QuantRange qr = GetQuantRange(frame.product_code);
     
     // Override with frame-specific quantization if provided
@@ -232,7 +237,7 @@ std::string RdaWriter::CreateMetadataJson(const RadarFrame& frame, uint32_t vali
     std::stringstream ss;
     ss << "{";
     ss << "\"s\":\"" << frame.station_id << "\",";
-    ss << "\"p\":\"" << GetProductCategory(frame.product_code) << "\",";
+    ss << "\"p\":\"" << (product.empty() ? std::string(GetProductCategory(frame.product_code)) : product) << "\",";
     ss << "\"t\":\"" << frame.timestamp << "\",";
     ss << "\"e\":" << std::fixed << std::setprecision(2) << frame.elevation << ",";
     // Gate spacing and first-gate range must retain the full source precision.
