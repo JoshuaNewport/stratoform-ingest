@@ -67,6 +67,20 @@ def arcgis(url, **params):
 RISK_COLORS = {"low": "#ffd400", "medium": "#ff8c00", "high": "#ff1e1e"}
 
 
+def _percent_number(value):
+    """NHC formation chance as a bare number string: "10%", 10 and " 10 % " -> "10".
+
+    The service has sent both "10" and "10%"; the app's label adds the % itself.
+    Returns "" when there is no number.
+    """
+    text = str(value if value is not None else "").strip().rstrip("%").strip()
+    try:
+        number = float(text)
+    except ValueError:
+        return ""
+    return f"{number:g}"
+
+
 def build_nhc_outlook():
     feats = []
     for layer, kind in ((3, "area"), (398, "motion"), (2, "point")):
@@ -74,15 +88,17 @@ def build_nhc_outlook():
             p = f.get("properties", {})
             risk = str(p.get("risk7day") or p.get("risk2day") or "").lower()
             color = RISK_COLORS.get(risk, "#ffd400")
+            prob2 = _percent_number(p.get("prob2day"))
+            prob7 = _percent_number(p.get("prob7day"))
             body = lines(
                 f"Basin {p.get('basin', '')}",
-                f"2-day formation chance {p.get('prob2day', '')} ({p.get('risk2day', '')})" if p.get("prob2day") else "",
-                f"7-day formation chance {p.get('prob7day', '')} ({p.get('risk7day', '')})" if p.get("prob7day") else "",
+                f"2-day formation chance {prob2}% ({p.get('risk2day', '')})" if prob2 else "",
+                f"7-day formation chance {prob7}% ({p.get('risk7day', '')})" if prob7 else "",
                 f"Issued {fmt_utc(from_epoch_ms(p.get('idp_filedate')))}" if p.get("idp_filedate") else "",
             )
             feats.append(feature(round_geom(f.get("geometry")), kind=kind,
                                  _title="NHC tropical weather outlook", _body=body, _color=color,
-                                 _label=str(p.get("prob7day") or "")))
+                                 _label=prob7))
     return _geojson_out(fc(feats))
 
 
