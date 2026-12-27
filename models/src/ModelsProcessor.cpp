@@ -25,6 +25,7 @@
 // display units (see the product tables).
 
 #include "sci/models/ModelsProcessor.h"
+#include "sci/models/WindRotation.h"
 #include "sci/core/DataRoot.h"
 #include "sci/core/Retention.h"
 #include "sci/l3/LevelIII_Types.h"
@@ -1229,6 +1230,8 @@ struct SourceGrid {
 struct Message {
     SourceGrid grid;
     std::vector<double> values;   // NaN where missing
+    // U/V along the grid axes rather than east/north (HRRR, RRFS Lambert).
+    bool uvGridRelative = false;
 };
 
 bool decodeMessage(const std::string& bytes, Message& out) {
@@ -1254,6 +1257,8 @@ bool decodeMessage(const std::string& bytes, Message& out) {
         double radius = 0;
         if (codes_get_double(h, "radius", &radius) == 0 && radius > 6.0e6) out.grid.radius = radius;
         ok = ok && (out.grid.scanning == 64 || out.grid.scanning == 0);
+        long uvRelative = 0;
+        if (codes_get_long(h, "uvRelativeToGrid", &uvRelative) == 0) out.uvGridRelative = uvRelative != 0;
     } else if (std::strcmp(gridType, "regular_ll") == 0) {
         out.grid.latlon = true;
         getl("Ni", out.grid.nx);
@@ -1288,19 +1293,19 @@ bool decodeMessage(const std::string& bytes, Message& out) {
 // ------------------------------------------------------------ reprojection
 
 // For each output cell, the source cell (bilinear: fractional i/j) or -1.
+// Lambert grids also keep, per output cell, the sin/cos of the angle between
+// the grid's +y axis and true north, to turn grid-relative winds earth-relative.
 struct Mapping {
     SourceGrid grid;
     OutputGrid out;
     std::vector<float> fi, fj;
+    std::vector<float> rotSin, rotCos;
 };
 
 void lambertForward(const SourceGrid& g, double latDeg, double lonDeg, double& x, double& y) {
     const double d2r = M_PI / 180.0;
-    const double p1 = g.latin1 * d2r, p2 = g.latin2 * d2r;
-    double n;
-    if (std::abs(p1 - p2) < 1e-9) n = std::sin(p1);
-    else n = std::log(std::cos(p1) / std::cos(p2)) /
-             std::log(std::tan(M_PI / 4 + p2 / 2) / std::tan(M_PI / 4 + p1 / 2));
+    const double p1 = g.latin1 * d2r;
+    const double n = sci::models::lambertConeConstant(g.latin1, g.latin2);
     const double F = std::cos(p1) * std::pow(std::tan(M_PI / 4 + p1 / 2), n) / n;
     const double rho = g.radius * F / std::pow(std::tan(M_PI / 4 + latDeg * d2r / 2), n);
     double dl = lonDeg - g.lov;
@@ -1330,6 +1335,11 @@ std::shared_ptr<const Mapping> mappingFor(const SourceGrid& g, const OutputGrid&
     m->fj.assign(total, -1.0f);
     double x0 = 0, y0 = 0;
     if (!g.latlon) lambertForward(g, g.lat1, g.lon1 > 180 ? g.lon1 - 360 : g.lon1, x0, y0);
+    const double cone = g.latlon ? 0.0 : sci::models::lambertConeConstant(g.latin1, g.latin2);
+    if (!g.latlon) {
+        m->rotSin.assign(total, 0.0f);
+        m->rotCos.assign(total, 1.0f);
+    }
     for (uint16_t r = 0; r < m->out.nlat; ++r) {
         const double lat = m->out.latMax - r * step;
         for (uint16_t c = 0; c < m->out.nlon; ++c) {
@@ -1352,6 +1362,11 @@ std::shared_ptr<const Mapping> mappingFor(const SourceGrid& g, const OutputGrid&
             const size_t k = static_cast<size_t>(r) * m->out.nlon + c;
             m->fi[k] = static_cast<float>(i);
             m->fj[k] = static_cast<float>(j);
+            if (!g.latlon) {
+                const double a = sci::models::lambertRotationAngle(cone, lon, g.lov);
+                m->rotSin[k] = static_cast<float>(std::sin(a));
+                m->rotCos[k] = static_cast<float>(std::cos(a));
+            }
         }
     }
     cache.push_back(m);
@@ -1874,6 +1889,14 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
         frame.data.assign(mapping->fi.size(), 1);
         uint32_t validCount = 0;
         double in[8];
+        // Wind direction needs earth-relative U/V; speed and shear only use
+        // the magnitude, which the rotation does not change.
+        const bool rotateWind = p->combine == Combine::Wdir && inputs.size() >= 2 &&
+                                inputs[0]->uvGridRelative && inputs[1]->uvGridRelative &&
+                                !mapping->rotSin.empty();
+        auto earthRelative = [&](size_t k) {
+            if (rotateWind) sci::models::gridToEarthWind(mapping->rotSin[k], mapping->rotCos[k], in[0], in[1]);
+        };
         const double range = static_cast<double>(p->qmax - p->qmin);
         if (use16) {
             // RdaWriter widens 16-bit values <= 255 as if they were 8-bit (x257), so
@@ -1891,6 +1914,7 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
                     if (std::isnan(in[n])) missing = true;
                 }
                 if (missing) continue;
+                earthRelative(k);
                 double v = combine(*p, in);
                 if (std::isnan(v)) continue;
                 v = v * p->scale + p->offset;
@@ -1915,6 +1939,7 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
                     if (std::isnan(in[n])) missing = true;
                 }
                 if (missing) continue;
+                earthRelative(k);
                 double v = combine(*p, in);
                 if (std::isnan(v)) continue;
                 v = v * p->scale + p->offset;

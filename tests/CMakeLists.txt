@@ -23,6 +23,11 @@ sci_add_test(core_env         core/test_env.cpp         LIBS sci_core)
 sci_add_test(core_retention   core/test_retention.cpp   LIBS sci_core)
 sci_add_test(core_web_server  core/test_web_server.cpp  LIBS sci_core sci_httplib)
 
+# -------------------------------------------------------------- models ----
+# Header-only wind rotation; needs no ecCodes.
+sci_add_test(models_wind_rotation models/test_wind_rotation.cpp)
+target_include_directories(models_wind_rotation PRIVATE ${PROJECT_SOURCE_DIR}/models/include)
+
 # ----------------------------------------------------------------- aws ----
 if(TARGET sci_aws)
     sci_add_test(aws_s3_helpers aws/test_s3_helpers.cpp LIBS sci_aws)
