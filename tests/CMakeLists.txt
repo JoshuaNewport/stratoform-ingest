@@ -68,4 +68,5 @@ endif()
 # ----------------------------------------------------------- Level III ----
 if(SCI_BUILD_L3)
     sci_add_test(l3_unit_retention l3/test_retention.cpp LIBS sci_core sci_l3 ${SCI_SQLITE3_TARGET})
+    sci_add_test(l3_unit_fetch_retry l3/test_fetch_retry.cpp LIBS sci_l3)
 endif()

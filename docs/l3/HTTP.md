@@ -34,6 +34,9 @@ The `stratoform-l3` daemon provides a RESTful Admin API by default. It can be di
     "disk_usage_gb": 4.52,
     "disk_usage_mb": 4628,
     "frame_count": 125,
+    "fetch_retries_exhausted": 0,
+    "fetch_retries_pending": 1,
+    "fetch_retries_total": 3,
     "frames_failed": 2,
     "frames_fetched": 123,
     "last_fetch_timestamp": 1708892143000,
@@ -41,6 +44,12 @@ The `stratoform-l3` daemon provides a RESTful Admin API by default. It can be di
     "uptime_seconds": 3600
 }
 ```
+- `frames_failed` counts every failed attempt. In S3 polling mode a failed
+  download is retried up to 4 times (after 15, 30, 60 and 120 s):
+  `fetch_retries_pending` are waiting, `fetch_retries_total` have been
+  re-queued, and `fetch_retries_exhausted` were given up (those frames are
+  missing; each is logged as "Giving up on ..."). SQS mode leaves the message
+  unacked instead, so SQS redelivers it.
 
 #### `GET /api/status`
 - **Description**: Get current service operational status.

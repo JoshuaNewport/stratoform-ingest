@@ -688,6 +688,8 @@ void BackgroundFrameFetcher::discovery_loop() {
     log_info("Level III Discovery loop started");
 
     while (!should_stop_.load()) {
+        enqueue_due_fetch_retries();
+
         size_t pending_tasks = thread_pool_ ? thread_pool_->pending_tasks() : 0;
         int threshold = 500;
         int interval = 10;
@@ -1136,7 +1138,7 @@ std::tuple<bool, size_t, size_t, std::chrono::system_clock::time_point> Backgrou
 
         for (const auto& item : to_process) {
             thread_pool_->enqueue([this, item]() {
-                this->fetch_and_process(item);
+                this->fetch_polled(item, 1);
             });
         }
 
@@ -1455,6 +1457,39 @@ bool BackgroundFrameFetcher::fetch_and_process(const DiscoveryItem& item) {
     }
 }
 
+void BackgroundFrameFetcher::fetch_polled(const DiscoveryItem& item, int attempt) {
+    if (fetch_and_process(item)) {
+        if (attempt > 1) {
+            std::cout << "✅ Fetched " << item.key << " on attempt " << attempt << std::endl;
+        }
+        return;
+    }
+    // fetch_and_process() returns false only when the download itself failed
+    // (the listing will never show this key again: StartAfter is past it).
+    if (fetch_retries_.schedule(item.key, item, attempt)) {
+        const int next = attempt + 1;
+        log_error("Will retry " + item.key + " in " +
+                  std::to_string(FetchRetryQueue<DiscoveryItem>::delay_before(next).count()) +
+                  " s (attempt " + std::to_string(next) + "/" +
+                  std::to_string(FetchRetryQueue<DiscoveryItem>::kMaxAttempts) + ")");
+        return;
+    }
+    fetch_retries_exhausted_.fetch_add(1);
+    log_error("Giving up on " + item.key + " after " +
+              std::to_string(FetchRetryQueue<DiscoveryItem>::kMaxAttempts) +
+              " download attempts; this frame is missing");
+}
+
+void BackgroundFrameFetcher::enqueue_due_fetch_retries() {
+    if (!thread_pool_) return;
+    for (auto& entry : fetch_retries_.take_due()) {
+        fetch_retries_total_.fetch_add(1);
+        const DiscoveryItem item = entry.item;
+        const int attempt = entry.attempt;
+        thread_pool_->enqueue([this, item, attempt]() { this->fetch_polled(item, attempt); });
+    }
+}
+
 std::string BackgroundFrameFetcher::get_prefix(
     const std::string& station, 
     const std::string& product, 
@@ -1525,6 +1560,9 @@ json BackgroundFrameFetcher::get_statistics() const {
     stats["sqs_polls_total"] = sqs_polls_.load();
     stats["sqs_messages_received"] = sqs_messages_received_.load();
     stats["sqs_messages_deleted"] = sqs_messages_deleted_.load();
+    stats["fetch_retries_pending"] = fetch_retries_.size();
+    stats["fetch_retries_total"] = fetch_retries_total_.load();
+    stats["fetch_retries_exhausted"] = fetch_retries_exhausted_.load();
     
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
