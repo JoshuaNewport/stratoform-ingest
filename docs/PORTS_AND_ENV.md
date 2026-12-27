@@ -92,7 +92,6 @@ fast off EC2.
 | `SC_L3_SQS_QUEUE_URL` | Use SQS push discovery from this queue instead of S3 listing | `NEXRAD_SQS_QUEUE_URL` |
 | `SC_L3_AWS_REGION` | Region of the SQS queue (default `us-east-1`) | `NEXRAD_AWS_REGION` |
 | `SC_L3_SINGLE_SITE_PRECIP_TYPE` | `0` disables single-site precipitation type | `MRMS_SINGLE_SITE_PRECIP_TYPE` |
-| `SC_L3_SINGLE_SITE_PRECIP_DRIFT` | `0` disables the steering-wind drift correction | `SINGLE_SITE_PRECIP_DRIFT` |
 | `SC_L3_STATION_STALE_MINUTES` | Minutes without any frame before a station is reported as not delivering (log line, `stale_stations` in `/api/metrics`; default 30) | |
 | `SC_L3_SAVE_RAW_LEVEL3` | Directory to copy raw digital storm-total products into (debugging; written outside the data root) | `SAVE_RAW_LEVEL3` |
 

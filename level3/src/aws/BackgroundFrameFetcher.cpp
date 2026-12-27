@@ -70,12 +70,12 @@ constexpr float kSingleSitePrecipQMax = 255.0f;
 constexpr double kSingleSiteMinVisibleDbz = -20.0;
 constexpr int kSingleSiteGridMaxAgeSeconds = 15 * 60;
 constexpr int kSingleSiteNearestTypeRadius = 2;
-// Drift correction. Precipitation the beam samples aloft is carried downwind
-// by the HRRR 850-700 mb mean wind while it falls, so each gate takes the type
-// where that precipitation lands. Snow falls about 1 m/s, rain about 6 m/s.
-constexpr double kSnowFallSpeedMs = 1.0;
-constexpr double kRainFallSpeedMs = 6.0;
-constexpr double kMaxDriftKm = 50.0;
+// Each gate takes the consensus class under its own ground position. There is
+// no wind-drift correction: moving the class to where precipitation seen aloft
+// would land, and painting it back at the gate, showed snow over towns where
+// rain was falling (KGSP over Andrews NC: a 2.7 km beam and a 16 m/s wind
+// moved the lookup 43 km into the Smokies). The map is read as "this is
+// falling here", so the class drawn at a place is the class at that place.
 // Only the lowest tilt carries a precipitation type: that is the sample closest
 // to the ground. A station's lowest elevation is learned from products that are
 // the lowest cut by definition (LowestTiltTracker); it is forgotten after two
@@ -177,13 +177,9 @@ std::string findPrecipGridTimestamp(const std::string& basePath,
     return best;
 }
 
-// The full-domain type grid plus, when stratoform-mrms published it, the HRRR
-// steering wind beside it (two 8-bit grid frames, m/s = (level - 128) / 2,
-// level 1 = no data).
+// The full-domain type grid.
 struct PrecipGridEntry {
     std::shared_ptr<ModelFrame> type;
-    std::shared_ptr<ModelFrame> windU;
-    std::shared_ptr<ModelFrame> windV;
 };
 
 bool loadGridFrame(const fs::path& path, ModelFrame& frame) {
@@ -210,7 +206,7 @@ struct PrecipGridCache {
         if (found == grids.end()) {
             auto frame = std::make_shared<ModelFrame>();
             if (!loadGridFrame(dir / "0.0.RDA", *frame)) return {};
-            found = grids.emplace(gridTimestamp, PrecipGridEntry{frame, nullptr, nullptr}).first;
+            found = grids.emplace(gridTimestamp, PrecipGridEntry{frame}).first;
             order.push_back(gridTimestamp);
             if (order.size() > kMaxEntries) {
                 grids.erase(order.front());
@@ -219,24 +215,7 @@ struct PrecipGridCache {
                 if (found == grids.end()) return {};
             }
         }
-        // The wind is written just after the type grid; pick it up late if the
-        // first lookup raced it.
-        PrecipGridEntry& entry = found->second;
-        if (!entry.windU || !entry.windV) {
-            std::error_code ec;
-            const fs::path uPath = dir / "steering_u.wind";
-            const fs::path vPath = dir / "steering_v.wind";
-            if (fs::exists(uPath, ec) && fs::exists(vPath, ec)) {
-                auto u = std::make_shared<ModelFrame>();
-                auto v = std::make_shared<ModelFrame>();
-                if (loadGridFrame(uPath, *u) && loadGridFrame(vPath, *v) &&
-                    u->nlat == v->nlat && u->nlon == v->nlon) {
-                    entry.windU = u;
-                    entry.windV = v;
-                }
-            }
-        }
-        return entry;
+        return found->second;
     }
 };
 
@@ -333,54 +312,6 @@ GateGridCache& gateGridCache() {
 
 uint16_t findNearestTypedCell(const ModelFrame& grid, const GateGridPoint& point);
 
-// Beam height above the radar (km), standard 4/3 earth refraction.
-double beamHeightKm(double rangeKm, double elevationDeg) {
-    constexpr double kEffectiveEarthKm = 6371.0 * 4.0 / 3.0;
-    const double el = elevationDeg * M_PI / 180.0;
-    return std::sqrt(rangeKm * rangeKm + kEffectiveEarthKm * kEffectiveEarthKm +
-                     2.0 * rangeKm * kEffectiveEarthKm * std::sin(el)) -
-           kEffectiveEarthKm;
-}
-
-// Steering wind (m/s, earth-relative) at a type-grid point, or false.
-bool steeringWindAt(const PrecipGridEntry& entry, const GateGridPoint& point,
-                    double& u, double& v) {
-    if (!entry.windU || !entry.windV) return false;
-    const ModelFrame& grid = *entry.type;
-    const ModelFrame& wu = *entry.windU;
-    const double lat = static_cast<double>(grid.lat_max) -
-                       static_cast<double>(point.row) * grid.lat_spacing;
-    double dLon = static_cast<double>(grid.lon_min) +
-                  static_cast<double>(point.col) * grid.lon_spacing -
-                  static_cast<double>(wu.lon_min);
-    while (dLon < -180.0) dLon += 360.0;
-    while (dLon >= 180.0) dLon -= 360.0;
-    const long col = std::lround(dLon / wu.lon_spacing);
-    const long row = std::lround((static_cast<double>(wu.lat_max) - lat) / wu.lat_spacing);
-    if (col < 0 || row < 0 || col >= wu.nlon || row >= wu.nlat) return false;
-    const size_t index = static_cast<size_t>(row) * wu.nlon + static_cast<size_t>(col);
-    const uint16_t lu = wu.data[index];
-    const uint16_t lv = entry.windV->data[index];
-    if (lu < 2 || lv < 2) return false;
-    u = (static_cast<double>(lu) - 128.0) / 2.0;
-    v = (static_cast<double>(lv) - 128.0) / 2.0;
-    return true;
-}
-
-// Move a type-grid point by an east/north displacement in km.
-GateGridPoint displacePoint(const ModelFrame& grid, const GateGridPoint& point,
-                            double eastKm, double northKm) {
-    const double lat = static_cast<double>(grid.lat_max) -
-                       static_cast<double>(point.row) * grid.lat_spacing;
-    const double kmPerDegLat = 111.32;
-    const double kmPerDegLon =
-        std::max(1.0, kmPerDegLat * std::cos(lat * M_PI / 180.0));
-    GateGridPoint out = point;
-    out.col = static_cast<float>(point.col + eastKm / kmPerDegLon / grid.lon_spacing);
-    out.row = static_cast<float>(point.row - northKm / kmPerDegLat / grid.lat_spacing);
-    return out;
-}
-
 uint16_t findNearestTypedCell(const ModelFrame& grid, const GateGridPoint& point) {
     if (point.col == std::numeric_limits<float>::lowest() ||
         point.row == std::numeric_limits<float>::lowest()) {
@@ -447,10 +378,6 @@ bool generateSingleSitePrecipType(FrameStorageManager& storage,
     const PrecipGridEntry entry = precipGridCache().get(basePath, timestamp);
     if (!entry.type) return false;
     const ModelFrame* grid = entry.type.get();
-    const bool driftEnabled = [] {
-        const char* value = sci::core::getenv_compat("SC_L3_SINGLE_SITE_PRECIP_DRIFT", "SINGLE_SITE_PRECIP_DRIFT");
-        return value == nullptr || std::strcmp(value, "0") != 0;
-    }();
     const auto points = gateGridCache().get(reflectivity, *grid);
     if (!points || points->size() < static_cast<size_t>(reflectivity.ray_count) *
                                         static_cast<size_t>(reflectivity.gate_count)) {
@@ -485,57 +412,11 @@ bool generateSingleSitePrecipType(FrameStorageManager& storage,
     typeFrame.storage_bits = 8;
     typeFrame.data.assign(reflectivity.data.size(), 1);
 
-    // Drift for a fall speed, capped, as an east/north displacement in km.
-    auto driftKm = [](double u, double v, double heightKm, double fallMs,
-                      double& east, double& north) {
-        const double seconds = heightKm * 1000.0 / fallMs;
-        east = u * seconds / 1000.0;
-        north = v * seconds / 1000.0;
-        const double length = std::hypot(east, north);
-        if (length > kMaxDriftKm) {
-            east *= kMaxDriftKm / length;
-            north *= kMaxDriftKm / length;
-        }
-    };
-
     uint32_t typedCells = 0;
-    uint32_t driftedCells = 0;
-    const bool haveWind = driftEnabled && entry.windU && entry.windV;
-    const uint32_t gateCount = reflectivity.gate_count;
     for (size_t gate = 0; gate < typeFrame.data.size(); ++gate) {
         const uint16_t reflectivityLevel = reflectivity.data[gate];
         if (reflectivityLevel < minVisibleLevel) continue;
-        const GateGridPoint& point = (*points)[gate];
-        uint16_t type = 1;
-        double u = 0.0;
-        double v = 0.0;
-        const bool pointOnGrid =
-            point.col != std::numeric_limits<float>::lowest() &&
-            point.row != std::numeric_limits<float>::lowest();
-        if (haveWind && pointOnGrid && steeringWindAt(entry, point, u, v)) {
-            const double rangeKm =
-                static_cast<double>(reflectivity.first_gate_dist) +
-                static_cast<double>(gate % gateCount) * reflectivity.gate_spacing;
-            const double heightKm = std::max(
-                0.0, beamHeightKm(rangeKm, reflectivity.elevation));
-            // Try snow's slow fall first; keep it only if snow is what lands.
-            // Otherwise the precipitation is liquid or ice aloft and falls fast.
-            double east = 0.0;
-            double north = 0.0;
-            driftKm(u, v, heightKm, kSnowFallSpeedMs, east, north);
-            const uint16_t snowLanding =
-                findNearestTypedCell(*grid, displacePoint(*grid, point, east, north));
-            if (snowLanding == 3) {
-                type = snowLanding;
-            } else {
-                driftKm(u, v, heightKm, kRainFallSpeedMs, east, north);
-                type = findNearestTypedCell(*grid, displacePoint(*grid, point, east, north));
-            }
-            if (type >= 2 && type <= 5) ++driftedCells;
-        }
-        // No wind, or the landing point has no class: use the class under the
-        // gate so drift never opens holes in the product.
-        if (type < 2 || type > 5) type = findNearestTypedCell(*grid, point);
+        const uint16_t type = findNearestTypedCell(*grid, (*points)[gate]);
         if (type < 2 || type > 5) continue;
         typeFrame.data[gate] = type;
         ++typedCells;
@@ -546,7 +427,6 @@ bool generateSingleSitePrecipType(FrameStorageManager& storage,
               << " timestamp=" << timestamp
               << " elev=" << reflectivity.elevation
               << " typed=" << typedCells
-              << " drift=" << (haveWind ? std::to_string(driftedCells) : std::string("off"))
               << std::endl;
     return storage.save_precipitation_type_frame(typeFrame);
 }
