@@ -192,6 +192,36 @@ int main() {
         }
     }
 
+    // Test 7: Restart after shutdown (Level III admin pause / resume)
+    {
+        log_info("\nTest 7: Restart after shutdown");
+        ThreadPool pool(3);
+        std::atomic<int> counter{0};
+        pool.enqueue([&counter]() { counter.fetch_add(1); });
+        pool.wait_until_idle();
+        pool.shutdown();
+        if (pool.is_running()) {
+            log_error("Test 7 failed: pool still running after shutdown");
+            return 1;
+        }
+        // Enqueued while stopped: dropped, as before.
+        pool.enqueue([&counter]() { counter.fetch_add(100); });
+        pool.restart();
+        if (!pool.is_running() || pool.worker_count() != 3) {
+            log_error("Test 7 failed: pool not running with 3 workers after restart");
+            return 1;
+        }
+        for (int i = 0; i < 20; ++i) pool.enqueue([&counter]() { counter.fetch_add(1); });
+        pool.wait_until_idle();
+        pool.restart();  // no-op while running
+        pool.shutdown();
+        if (counter.load() != 21) {
+            log_error("Test 7 failed: counter " + std::to_string(counter.load()) + ", expected 21");
+            return 1;
+        }
+        log_success("Test 7 completed: tasks run again after restart");
+    }
+
     log_info("\n=== All ThreadPool tests completed successfully ===");
     return 0;
 }

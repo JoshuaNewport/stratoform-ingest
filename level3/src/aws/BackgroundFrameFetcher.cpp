@@ -645,6 +645,10 @@ void BackgroundFrameFetcher::start() {
     }
     
     should_stop_.store(false);
+    // stop() (admin pause) shuts the pools down; resume must bring them back,
+    // or discovery keeps queueing work that no worker ever runs.
+    if (thread_pool_) thread_pool_->restart();
+    if (discovery_pool_) discovery_pool_->restart();
     is_running_.store(true);
 
     {

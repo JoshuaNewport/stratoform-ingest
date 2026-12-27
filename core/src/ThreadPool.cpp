@@ -13,11 +13,27 @@ ThreadPool::ThreadPool(size_t worker_count, size_t max_queue_size) : max_queue_s
         worker_count = std::max(1U, std::thread::hardware_concurrency() / 2);
     }
 
+    worker_count_ = worker_count;
     stop_.store(false);
+    spawn_workers();
+}
 
-    for (size_t i = 0; i < worker_count; ++i) {
+void ThreadPool::spawn_workers() {
+    for (size_t i = 0; i < worker_count_; ++i) {
         workers_.emplace_back([this]() { this->worker_loop(); });
     }
+}
+
+void ThreadPool::restart() {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    if (!stop_.load()) return;
+    // shutdown() joined every worker; start a fresh set.
+    workers_.clear();
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        stop_.store(false);
+    }
+    spawn_workers();
 }
 
 ThreadPool::~ThreadPool() {
@@ -51,6 +67,7 @@ void ThreadPool::wait_until_idle() {
 }
 
 void ThreadPool::shutdown() {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     if (stop_.load()) return;
 
     {
