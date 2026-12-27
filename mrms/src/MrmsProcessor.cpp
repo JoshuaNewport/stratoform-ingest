@@ -60,6 +60,8 @@ const char* mrmsEnv(const char* legacyName) {
     return sci::core::getenv_compat(name.c_str(), legacyName);
 }
 
+bool parseTimestamp(const std::string& ts, std::time_t& out);
+
 constexpr const char* kStation = "MRMS";
 // Use the national quality-controlled base reflectivity: the mosaic of each
 // radar's lowest tilt, with clutter and non-precipitation echoes removed. It
@@ -820,18 +822,13 @@ bool latestMrmsKey(Aws::S3::S3Client& s3, const std::string& product,
     return true;
 }
 
-// Newest MRMS GRIB2 for `product` from the bucket, gunzipped into `out`.
-bool fetchMrmsFromS3(const std::string& product, std::string& out) {
-    Aws::S3::S3Client* s3 = noaaS3();
-    if (!s3) return false;
-    std::string key;
-    if (!latestMrmsKey(*s3, product, key)) return false;
-
+// One MRMS bucket key, gunzipped into `out`.
+bool downloadMrmsKey(Aws::S3::S3Client& s3, const std::string& key, std::string& out) {
     constexpr int kAttempts = 3;
     for (int attempt = 1; attempt <= kAttempts; ++attempt) {
         std::string compressed;
         std::string error;
-        if (sci::aws::get_object(*s3, sci::aws::kMrmsBucket, key, compressed, &error)) {
+        if (sci::aws::get_object(s3, sci::aws::kMrmsBucket, key, compressed, &error)) {
             if (inflateGzip(compressed, out, false)) return true;
             error = "invalid gzip payload (bytes=" + std::to_string(compressed.size()) + ")";
         }
@@ -842,6 +839,37 @@ bool fetchMrmsFromS3(const std::string& product, std::string& out) {
         }
     }
     return false;
+}
+
+// Timestamp (YYYYMMDD_HHMMSS) of an MRMS bucket key
+// CONUS/<product>/<YYYYMMDD>/MRMS_<product>_<YYYYMMDD-HHMMSS>.grib2.gz.
+std::string timestampOfKey(const std::string& key) {
+    const size_t end = key.rfind(".grib2.gz");
+    if (end == std::string::npos || end < 15) return {};
+    std::string ts = key.substr(end - 15, 15);
+    if (ts[8] != '-') return {};
+    ts[8] = '_';
+    return ts;
+}
+
+// The reflectivity and PrecipFlag grids come every 2 minutes. A newest frame
+// older than this means the source has stalled: S3 (noaa-mrms-pds has stopped
+// receiving files before while NCEP kept publishing) or NCEP. Override with
+// SC_MRMS_STALE_MINUTES.
+std::time_t staleAfterSeconds() {
+    if (const char* v = mrmsEnv("MRMS_STALE_MINUTES")) {
+        char* end = nullptr;
+        const long minutes = std::strtol(v, &end, 10);
+        if (end != v && minutes > 0) return static_cast<std::time_t>(minutes) * 60;
+    }
+    return 10 * 60;
+}
+
+// Age in seconds of a YYYYMMDD_HHMMSS timestamp, or -1 if it does not parse.
+long ageSeconds(const std::string& ts) {
+    std::time_t t = 0;
+    if (!parseTimestamp(ts, t)) return -1;
+    return static_cast<long>(std::time(nullptr) - t);
 }
 
 // HRRR wrfprs objects on the bucket mirror the NOMADS layout:
@@ -4614,14 +4642,49 @@ bool validateGridRda(const fs::path& path, const ProductSpec& spec,
     return ok;
 }
 
+// Newest grid of `spec`: the S3 bucket first, NCEP when S3 fails or its
+// newest key has stopped advancing (then whichever source is newer).
 bool fetchProduct(const ProductSpec& spec, GribData& data) {
     std::string grib;
-    if (!fetchMrmsFromS3(spec.s3Product, grib)) {
-        if (noaaS3()) logInfo(std::string("MRMS ") + spec.s3Product +
-                              " unavailable on S3; using NCEP");
-        if (!fetchCompressedUrl(spec.url, grib)) return false;
+    std::string key;
+    Aws::S3::S3Client* s3 = noaaS3();
+    if (s3 && latestMrmsKey(*s3, spec.s3Product, key)) {
+        const std::string keyTs = timestampOfKey(key);
+        const long age = ageSeconds(keyTs);
+        if (age > staleAfterSeconds()) {
+            logError(std::string("MRMS S3 ") + spec.s3Product + " is stale: newest key " + keyTs +
+                     " is " + std::to_string(age / 60) + " min old; trying NCEP");
+            GribData ncep;
+            if (fetchCompressedUrl(spec.url, grib) && decodeGrib(grib, ncep)) {
+                if (ncep.timestamp > keyTs) {
+                    logInfo(std::string("MRMS ") + spec.id + " " + ncep.timestamp + " from NCEP");
+                    data = std::move(ncep);
+                    return true;
+                }
+                logError(std::string("MRMS ") + spec.id + ": NCEP is no newer (" + ncep.timestamp + ")");
+            } else {
+                logError(std::string("MRMS ") + spec.id + ": NCEP fallback failed");
+            }
+            grib.clear();
+        }
+        if (downloadMrmsKey(*s3, key, grib)) return decodeGrib(grib, data);
     }
+    if (s3) logInfo(std::string("MRMS ") + spec.s3Product + " unavailable on S3; using NCEP");
+    if (!fetchCompressedUrl(spec.url, grib)) return false;
     return decodeGrib(grib, data);
+}
+
+// True when the index has `product` at `timestamp`.
+bool hasIndexedFrame(sqlite3* db, const char* product, const std::string& timestamp) {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT 1 FROM frames WHERE station = ? AND product_name = ? AND timestamp = ? LIMIT 1;";
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, kStation, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, product, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, timestamp.c_str(), -1, SQLITE_TRANSIENT);
+    const bool found = sqlite3_step(stmt) == SQLITE_ROW;
+    sqlite3_finalize(stmt);
+    return found;
 }
 
 // Older MRMS frames used a coarser geometry and a packed
@@ -4975,17 +5038,6 @@ const AnalysisSpec kAnalysisSpecs[] = {
       "MultiSensor_QPE_72H_Pass2_00.00", "MultiSensor_QPE_72H_Pass2_00.00", "mrms_qpe_72h", 2011, 0.0f, 60.0f}, 1.0 / 25.4, 0.01, 12},
 };
 
-// Timestamp (YYYYMMDD_HHMMSS) of an MRMS bucket key
-// CONUS/<product>/<YYYYMMDD>/MRMS_<product>_<YYYYMMDD-HHMMSS>.grib2.gz.
-std::string timestampOfKey(const std::string& key) {
-    const size_t end = key.rfind(".grib2.gz");
-    if (end == std::string::npos || end < 15) return {};
-    std::string ts = key.substr(end - 15, 15);
-    if (ts[8] != '-') return {};
-    ts[8] = '_';
-    return ts;
-}
-
 std::string newestIndexedTimestamp(sqlite3* db, const char* product) {
     sqlite3_stmt* stmt = nullptr;
     const char* sql = "SELECT MAX(timestamp) FROM frames WHERE station = ? AND product_name = ?;";
@@ -5168,7 +5220,49 @@ bool runCycle(const Options& options, sqlite3*& db) {
     GribData reflectivityData;
     GribData precipData;
     if (!fetchProduct(kReflectivitySpec, reflectivityData)) return false;
+    const std::string& frameTs = reflectivityData.timestamp;
+    const long reflAge = ageSeconds(frameTs);
+    if (reflAge > staleAfterSeconds()) {
+        logError("MRMS reflectivity is stale: newest frame " + frameTs + " is " +
+                 std::to_string(reflAge / 60) + " min old on S3 and NCEP");
+    }
+
+    // A frame already written is not written again: re-running the
+    // consensus with newer METARs would change a published frame under the
+    // same timestamp. `lastDone` also covers a precipitation-type frame that
+    // had no valid samples (never indexed).
+    static std::string lastDone;
+    const bool reflectivityDone = hasIndexedFrame(db, kReflectivitySpec.id, frameTs);
+    if (reflectivityDone && (frameTs == lastDone || hasIndexedFrame(db, kPrecipSpec.id, frameTs))) {
+        logInfo("MRMS " + frameTs + " already written; no newer reflectivity");
+        processAnalysisProducts(options, db);
+        cleanupMrms(options, db);
+        return true;
+    }
+
     if (!fetchProduct(kPrecipSpec, precipData)) return false;
+    // The two products are listed and fetched separately, and the precipitation
+    // type is published under the reflectivity's timestamp. A PrecipFlag grid
+    // from another time (its listing lagging, or NCEP's .latest behind) would
+    // show an old classification as current, so it is skipped and retried
+    // next cycle.
+    std::time_t reflTime = 0;
+    std::time_t precipTime = 0;
+    constexpr long kPrecipToleranceSeconds = 4 * 60;
+    const bool timesParse = parseTimestamp(frameTs, reflTime) &&
+                            parseTimestamp(precipData.timestamp, precipTime);
+    const long skew = timesParse ? std::labs(static_cast<long>(precipTime - reflTime)) : -1;
+    if (skew < 0 || skew > kPrecipToleranceSeconds) {
+        logError("MRMS PrecipFlag " + precipData.timestamp + " does not match reflectivity " + frameTs +
+                 (skew >= 0 ? " (" + std::to_string(skew) + " s apart)" : std::string()) +
+                 "; precipitation type not written this cycle");
+        bool ok = true;
+        if (!reflectivityDone)
+            ok = processProduct(options, db, kReflectivitySpec, reflectivityData, nullptr);
+        processAnalysisProducts(options, db);
+        cleanupMrms(options, db);
+        return ok;
+    }
 
     // Real HRRR CICEP/CFRZR supplies sleet/freezing rain that MRMS cannot
     // encode. HRRR is the authoritative base by default; MRMS and recent METAR
@@ -5203,9 +5297,11 @@ bool runCycle(const Options& options, sqlite3*& db) {
     }
 
     bool ok = true;
-    ok = processProduct(options, db, kReflectivitySpec, reflectivityData, nullptr) && ok;
+    if (!reflectivityDone)
+        ok = processProduct(options, db, kReflectivitySpec, reflectivityData, nullptr) && ok;
     ok = processProduct(options, db, kPrecipSpec, precipData, &reflectivityData,
                         &reflectivityData.timestamp) && ok;
+    lastDone = frameTs;
 
     // Write the same consensus without the MRMS footprint or national
     // reflectivity mask. The single-site fetcher samples this grid onto each

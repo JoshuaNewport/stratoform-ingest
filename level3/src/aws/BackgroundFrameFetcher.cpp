@@ -1,6 +1,7 @@
 #include "sci/l3/BackgroundFrameFetcher.h"
 #include "sci/core/Retention.h"
 #include "sci/core/Env.h"
+#include "sci/core/AtomicFile.h"
 #include "sci/l3/LevelIII_Parser.h"
 #include "sci/l3/FrameStorageManager.h"
 #include "sci/l3/ProductDatabase.h"
@@ -21,6 +22,8 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <stdexcept>
+#include <type_traits>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -670,6 +673,8 @@ void BackgroundFrameFetcher::set_monitored_stations(const std::set<std::string>&
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
         config_.monitored_stations = stations;
+        // An admin change is newer than SC_L3_MONITORED_STATIONS: save it.
+        config_.overridden_keys.erase("monitored_stations");
     }
     save_config();
 }
@@ -688,6 +693,8 @@ void BackgroundFrameFetcher::discovery_loop() {
     log_info("Level III Discovery loop started");
 
     while (!should_stop_.load()) {
+        enqueue_due_fetch_retries();
+
         size_t pending_tasks = thread_pool_ ? thread_pool_->pending_tasks() : 0;
         int threshold = 500;
         int interval = 10;
@@ -712,16 +719,7 @@ void BackgroundFrameFetcher::discovery_loop() {
             // directory walk runs on the storage manager's own thread so it
             // never stalls discovery.
             if (++cleanup_counter_ >= CLEANUP_INTERVAL) {
-                int max_frames = sci::core::kClientFrameLimit;
-                int max_age = sci::core::kDefaultMaxFrameAgeHours;
-                {
-                    std::lock_guard<std::mutex> lock(config_mutex_);
-                    max_frames = config_.max_frames_per_station;
-                    max_age = config_.max_frame_age_hours;
-                }
-                // The client never reads more than kClientFrameLimit frames.
-                max_frames = std::min(max_frames, sci::core::kClientFrameLimit);
-                storage_->request_cleanup(max_frames, max_age);
+                request_storage_cleanup();
                 cleanup_counter_ = 0;
             }
         }
@@ -732,11 +730,41 @@ void BackgroundFrameFetcher::discovery_loop() {
     }
 }
 
+void BackgroundFrameFetcher::request_storage_cleanup() {
+    if (!storage_) return;
+    int max_frames = sci::core::kClientFrameLimit;
+    int max_age = sci::core::kDefaultMaxFrameAgeHours;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        max_frames = config_.max_frames_per_station;
+        max_age = config_.max_frame_age_hours;
+    }
+    // The client never reads more than kClientFrameLimit frames.
+    max_frames = std::min(max_frames, sci::core::kClientFrameLimit);
+    storage_->request_cleanup(max_frames, max_age);
+}
+
 void BackgroundFrameFetcher::sqs_poll_loop() {
     log_info("Level III SQS discovery loop started");
+    // Retention has to run here too: the S3 polling loop is the only other
+    // place that requests it, and it never runs in SQS mode. Same cadence as
+    // polling mode (every CLEANUP_INTERVAL scan intervals), but by the clock
+    // because one SQS receive can long-poll for up to 20 s.
+    auto last_cleanup = std::chrono::steady_clock::now();
     while (!should_stop_.load()) {
         poll_sqs_once();
         if (should_stop_.load()) break;
+
+        int scan_interval = 10;
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            scan_interval = std::max(1, config_.scan_interval_seconds);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_cleanup >= std::chrono::seconds(scan_interval * CLEANUP_INTERVAL)) {
+            request_storage_cleanup();
+            last_cleanup = now;
+        }
         // Brief pause between receives; ReceiveMessage already long-polls for up
         // to sqs_wait_time_seconds, so this only prevents a busy loop when the
         // queue is empty.
@@ -1136,7 +1164,7 @@ std::tuple<bool, size_t, size_t, std::chrono::system_clock::time_point> Backgrou
 
         for (const auto& item : to_process) {
             thread_pool_->enqueue([this, item]() {
-                this->fetch_and_process(item);
+                this->fetch_polled(item, 1);
             });
         }
 
@@ -1455,6 +1483,39 @@ bool BackgroundFrameFetcher::fetch_and_process(const DiscoveryItem& item) {
     }
 }
 
+void BackgroundFrameFetcher::fetch_polled(const DiscoveryItem& item, int attempt) {
+    if (fetch_and_process(item)) {
+        if (attempt > 1) {
+            std::cout << "✅ Fetched " << item.key << " on attempt " << attempt << std::endl;
+        }
+        return;
+    }
+    // fetch_and_process() returns false only when the download itself failed
+    // (the listing will never show this key again: StartAfter is past it).
+    if (fetch_retries_.schedule(item.key, item, attempt)) {
+        const int next = attempt + 1;
+        log_error("Will retry " + item.key + " in " +
+                  std::to_string(FetchRetryQueue<DiscoveryItem>::delay_before(next).count()) +
+                  " s (attempt " + std::to_string(next) + "/" +
+                  std::to_string(FetchRetryQueue<DiscoveryItem>::kMaxAttempts) + ")");
+        return;
+    }
+    fetch_retries_exhausted_.fetch_add(1);
+    log_error("Giving up on " + item.key + " after " +
+              std::to_string(FetchRetryQueue<DiscoveryItem>::kMaxAttempts) +
+              " download attempts; this frame is missing");
+}
+
+void BackgroundFrameFetcher::enqueue_due_fetch_retries() {
+    if (!thread_pool_) return;
+    for (auto& entry : fetch_retries_.take_due()) {
+        fetch_retries_total_.fetch_add(1);
+        const DiscoveryItem item = entry.item;
+        const int attempt = entry.attempt;
+        thread_pool_->enqueue([this, item, attempt]() { this->fetch_polled(item, attempt); });
+    }
+}
+
 std::string BackgroundFrameFetcher::get_prefix(
     const std::string& station, 
     const std::string& product, 
@@ -1525,6 +1586,9 @@ json BackgroundFrameFetcher::get_statistics() const {
     stats["sqs_polls_total"] = sqs_polls_.load();
     stats["sqs_messages_received"] = sqs_messages_received_.load();
     stats["sqs_messages_deleted"] = sqs_messages_deleted_.load();
+    stats["fetch_retries_pending"] = fetch_retries_.size();
+    stats["fetch_retries_total"] = fetch_retries_total_.load();
+    stats["fetch_retries_exhausted"] = fetch_retries_exhausted_.load();
     
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
@@ -1621,125 +1685,168 @@ void BackgroundFrameFetcher::log_error(const std::string& msg) const {
     std::cerr << "❌ " << msg << std::endl;
 }
 
+namespace {
+
+// Every key level3_config.json may hold, with its FrameFetcherConfig field.
+template <typename Fn>
+void for_each_config_key(FrameFetcherConfig& c, Fn&& fn) {
+    fn("scan_interval_seconds", c.scan_interval_seconds);
+    fn("max_frames_per_station", c.max_frames_per_station);
+    fn("max_frame_age_hours", c.max_frame_age_hours);
+    fn("thread_pool_size", c.thread_pool_size);
+    fn("storage_bits", c.storage_bits);
+    fn("max_poll_interval_seconds", c.max_poll_interval_seconds);
+    fn("active_window_seconds", c.active_window_seconds);
+    fn("use_sqs", c.use_sqs);
+    fn("sqs_queue_url", c.sqs_queue_url);
+    fn("aws_region", c.aws_region);
+    fn("sqs_wait_time_seconds", c.sqs_wait_time_seconds);
+    fn("sqs_max_messages", c.sqs_max_messages);
+    // Backfill: with catchup on, a cold start fetches every frame in the
+    // lookback window (e.g. 8 h covers 90 frames at a 5-minute cadence).
+    fn("catchup", c.catchup);
+    fn("data_lookback_hours", c.data_lookback_hours);
+    fn("discovery_catchup_limit", c.discovery_catchup_limit);
+}
+
+// Plain values of every key, ignoring overrides.
+json config_values(const FrameFetcherConfig& config) {
+    FrameFetcherConfig c = config;
+    json out = json::object();
+    out["monitored_stations"] = json(std::vector<std::string>(
+        c.monitored_stations.begin(), c.monitored_stations.end()));
+    for_each_config_key(c, [&](const char* key, auto& field) { out[key] = field; });
+    return out;
+}
+
+} // namespace
+
+bool apply_config_json(const json& file, FrameFetcherConfig& config, std::string* error) {
+    auto fail = [&](const std::string& msg) {
+        if (error) *error = msg;
+        return false;
+    };
+    if (!file.is_object()) return fail("top level is not a JSON object");
+
+    FrameFetcherConfig next = config;
+    auto overridden = [&](const char* key) { return next.overridden_keys.count(key) > 0; };
+
+    if (file.contains("monitored_stations") && !overridden("monitored_stations")) {
+        const json& list = file.at("monitored_stations");
+        if (!list.is_array()) return fail("\"monitored_stations\" is not an array");
+        std::set<std::string> stations;
+        for (const auto& station : list) {
+            if (!station.is_string()) return fail("\"monitored_stations\" holds a non-string entry");
+            stations.insert(station.get<std::string>());
+        }
+        next.monitored_stations = std::move(stations);
+    }
+
+    std::string bad_key;
+    std::string bad_what;
+    for_each_config_key(next, [&](const char* key, auto& field) {
+        if (!bad_key.empty() || !file.contains(key) || overridden(key)) return;
+        const json& value = file.at(key);
+        using T = std::decay_t<decltype(field)>;
+        // nlohmann converts between number types and bool silently; require
+        // the JSON type to match so "10" or true is reported, not guessed.
+        const bool type_ok = std::is_same_v<T, bool> ? value.is_boolean()
+                           : std::is_same_v<T, std::string> ? value.is_string()
+                           : value.is_number();
+        if (!type_ok) {
+            bad_key = key;
+            bad_what = std::string("has the wrong type (") + value.type_name() + ")";
+            return;
+        }
+        try {
+            field = value.get<T>();
+        } catch (const std::exception& e) {
+            bad_key = key;
+            bad_what = e.what();
+        }
+    });
+    if (!bad_key.empty()) return fail("\"" + bad_key + "\" " + bad_what);
+
+    next.data_lookback_hours = std::max(1, next.data_lookback_hours);
+    next.discovery_catchup_limit = std::max(1, next.discovery_catchup_limit);
+    config = std::move(next);
+    return true;
+}
+
+json config_to_json(const FrameFetcherConfig& config, const json& file) {
+    json out = file.is_object() ? file : json::object();
+    const json values = config_values(config);
+    for (const auto& [key, value] : values.items()) {
+        if (config.overridden_keys.count(key)) continue;  // keep the file's value (or none)
+        out[key] = value;
+    }
+    return out;
+}
+
 void BackgroundFrameFetcher::save_config() const {
     try {
         std::lock_guard<std::mutex> lock(config_mutex_);
-        
-        json config_json;
-        json stations_array = json::array();
-        for (const auto& station : config_.monitored_stations) {
-            stations_array.push_back(station);
+        json config_json = config_to_json(config_, config_file_json_);
+        const std::string text = config_json.dump(2) + "\n";
+        const std::string config_path = base_path_ + "/level3_config.json";
+        std::string error;
+        if (!sci::core::atomic_write_file(config_path, text.data(), text.size(), &error)) {
+            log_error("Failed to save " + config_path + ": " + error);
+            return;
         }
-        config_json["monitored_stations"] = stations_array;
-        config_json["scan_interval_seconds"] = config_.scan_interval_seconds;
-        config_json["max_frames_per_station"] = config_.max_frames_per_station;
-        config_json["max_frame_age_hours"] = config_.max_frame_age_hours;
-        config_json["thread_pool_size"] = config_.thread_pool_size;
-        config_json["storage_bits"] = config_.storage_bits;
-        config_json["max_poll_interval_seconds"] = config_.max_poll_interval_seconds;
-        config_json["active_window_seconds"] = config_.active_window_seconds;
-        config_json["use_sqs"] = config_.use_sqs;
-        config_json["sqs_queue_url"] = config_.sqs_queue_url;
-        config_json["aws_region"] = config_.aws_region;
-        config_json["sqs_wait_time_seconds"] = config_.sqs_wait_time_seconds;
-        config_json["sqs_max_messages"] = config_.sqs_max_messages;
-        config_json["catchup"] = config_.catchup;
-        config_json["data_lookback_hours"] = config_.data_lookback_hours;
-        config_json["discovery_catchup_limit"] = config_.discovery_catchup_limit;
-        
-        std::string config_path = base_path_ + "/level3_config.json";
-        std::ofstream config_file(config_path);
-        if (config_file.is_open()) {
-            config_file << config_json.dump(2);
-            config_file.close();
-        }
+        config_file_json_ = std::move(config_json);
     } catch (const std::exception& e) {
         log_error("Failed to save config: " + std::string(e.what()));
     }
 }
 
 void BackgroundFrameFetcher::load_config() {
-    try {
-        std::string config_path = base_path_ + "/level3_config.json";
-        std::ifstream config_file(config_path);
-        
-        if (!config_file.is_open()) {
-            save_config();
-            return;
-        }
-        
-        json config_json;
-        config_file >> config_json;
-        config_file.close();
-        
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        
-        if (config_json.contains("monitored_stations") && config_json["monitored_stations"].is_array()) {
-            config_.monitored_stations.clear();
-            for (const auto& station : config_json["monitored_stations"]) {
-                if (station.is_string()) {
-                    config_.monitored_stations.insert(station.get<std::string>());
-                }
-            }
-        }
-        
-        if (config_json.contains("scan_interval_seconds")) {
-            config_.scan_interval_seconds = config_json["scan_interval_seconds"];
-        }
-        
-        if (config_json.contains("max_frames_per_station")) {
-            config_.max_frames_per_station = config_json["max_frames_per_station"];
-        }
-        if (config_json.contains("max_frame_age_hours")) {
-            config_.max_frame_age_hours = config_json["max_frame_age_hours"];
-        }
-        
-        if (config_json.contains("thread_pool_size")) {
-            config_.thread_pool_size = config_json["thread_pool_size"];
-        }
-        
-        if (config_json.contains("storage_bits")) {
-            config_.storage_bits = config_json["storage_bits"];
-        }
-        
-        if (config_json.contains("max_poll_interval_seconds")) {
-            config_.max_poll_interval_seconds = config_json["max_poll_interval_seconds"];
-        }
-        
-        if (config_json.contains("active_window_seconds")) {
-            config_.active_window_seconds = config_json["active_window_seconds"];
-        }
-
-        if (config_json.contains("use_sqs")) {
-            config_.use_sqs = config_json["use_sqs"];
-        }
-        if (config_json.contains("sqs_queue_url")) {
-            config_.sqs_queue_url = config_json["sqs_queue_url"];
-        }
-        if (config_json.contains("aws_region")) {
-            config_.aws_region = config_json["aws_region"];
-        }
-        if (config_json.contains("sqs_wait_time_seconds")) {
-            config_.sqs_wait_time_seconds = config_json["sqs_wait_time_seconds"];
-        }
-        if (config_json.contains("sqs_max_messages")) {
-            config_.sqs_max_messages = config_json["sqs_max_messages"];
-        }
-        // Backfill: with catchup on, a cold start fetches every frame in the
-        // lookback window (e.g. 8 h covers 90 frames at a 5-minute cadence).
-        if (config_json.contains("catchup")) {
-            config_.catchup = config_json["catchup"];
-        }
-        if (config_json.contains("data_lookback_hours")) {
-            config_.data_lookback_hours = std::max(1, config_json["data_lookback_hours"].get<int>());
-        }
-        if (config_json.contains("discovery_catchup_limit")) {
-            config_.discovery_catchup_limit = std::max(1, config_json["discovery_catchup_limit"].get<int>());
-        }
-    } catch (const std::exception& e) {
-        log_error("Failed to load config: " + std::string(e.what()));
+    const std::string config_path = base_path_ + "/level3_config.json";
+    std::error_code ec;
+    if (!std::filesystem::exists(config_path, ec) && !ec) {
+        std::cout << "📝 " << config_path << " not found; writing one with the current settings"
+                  << std::endl;
         save_config();
+        return;
     }
+
+    // From here on the file exists: any problem is fatal and the file is left
+    // as it is (it may hold a hand-edited station list).
+    auto refuse = [&](const std::string& why) {
+        throw std::runtime_error(config_path + " " + why +
+                                 "; fix or remove it (it was left unchanged)");
+    };
+
+    std::ifstream config_file(config_path);
+    if (!config_file.is_open()) refuse("cannot be opened");
+    json file_json;
+    try {
+        config_file >> file_json;
+    } catch (const std::exception& e) {
+        refuse(std::string("is not valid JSON: ") + e.what());
+    }
+
+    FrameFetcherConfig next;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        next = config_;
+    }
+    std::string error;
+    if (!apply_config_json(file_json, next, &error)) refuse("is invalid: " + error);
+
+    // Say which file values are being ignored, so a stale file never looks
+    // like it is in effect.
+    const json file_values = config_values(next);
+    for (const auto& key : next.overridden_keys) {
+        if (!file_json.contains(key)) continue;
+        if (file_json.at(key) == file_values.value(key, json())) continue;
+        std::cout << "⚙️  level3_config.json \"" << key << "\" ignored: set from the "
+                  << "command line or environment" << std::endl;
+    }
+
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    config_ = std::move(next);
+    config_file_json_ = std::move(file_json);
 }
 
 FrameFetcherConfig BackgroundFrameFetcher::get_config() const {
@@ -1750,7 +1857,20 @@ FrameFetcherConfig BackgroundFrameFetcher::get_config() const {
 void BackgroundFrameFetcher::set_config(const FrameFetcherConfig& config) {
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
+        // Keys the admin changed are no longer "from the command line or
+        // environment": the new value is live and gets saved.
+        const json before = config_values(config_);
+        const json after = config_values(config);
+        std::set<std::string> overridden = config_.overridden_keys;
+        for (auto it = overridden.begin(); it != overridden.end();) {
+            if (before.value(*it, json()) != after.value(*it, json())) {
+                it = overridden.erase(it);
+            } else {
+                ++it;
+            }
+        }
         config_ = config;
+        config_.overridden_keys = std::move(overridden);
     }
     save_config();
 }

@@ -1603,6 +1603,18 @@ std::string fieldKey(const Field& f) {
 
 enum class HourResult { Written, NotOut, Failed };
 
+// Whether a product can exist at forecast hour `fh`. Accumulated, max/min and
+// average fields have no F00. An "acc1" field is the accumulation over the
+// model's accStep (6 h for GFS and GEFS), which the files carry only on
+// multiples of that step: at GFS F009 the APCP bucket is "6-9 hour acc", not
+// a 6-hour total. Asking for it there would fail the hour on every pass.
+bool availableAt(const ModelDef& m, const ProductSpec& p, int fh) {
+    if (fh == 0) return hasF00(p);
+    for (const auto& f : p.fields)
+        if (f.when && std::strcmp(f.when, "acc1") == 0 && m.accStep > 1 && fh % m.accStep != 0) return false;
+    return true;
+}
+
 HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const std::tm& cycle, int fh) {
     const std::string run = stamp(cycle);
     char fileName[16];
@@ -1610,7 +1622,7 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
     const std::set<std::string> have = indexedProducts(db, m.station, run, fileName);
     std::vector<const ProductSpec*> wanted;
     for (const auto& p : *m.products)
-        if (!have.count(p.id) && (fh > 0 || hasF00(p)) && (o.products.empty() || o.products.count(p.id)))
+        if (!have.count(p.id) && availableAt(m, p, fh) && (o.products.empty() || o.products.count(p.id)))
             wanted.push_back(&p);
     if (wanted.empty()) return HourResult::Written;
 
@@ -1844,6 +1856,11 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
         auto needs16 = [&](const ProductSpec& prod) -> bool {
             const std::string id = prod.id;
             if (id == "mslp" || id == "pwat" || id == "stp" || id == "ship" || id == "lftx") return true;
+            // Fields whose useful values sit at the bottom of a wide range: an
+            // 8-bit step (prate 0.04 in/h, smoke 5.9 ug/m3, smokecol 20 mg/m2,
+            // ltng 0.2, snod 0.8 in) would store light rain and snow, light
+            // smoke or a thin snowpack as the bottom level, shown as zero.
+            if (id == "prate" || id == "smoke" || id == "smokecol" || id == "ltng" || id == "snod") return true;
             if (id.rfind("cape", 0) == 0 || id.rfind("cin", 0) == 0) return true; // CAPE*/CIN* / cape03
             if (id.rfind("srh", 0) == 0) return true;
             if (id.find("qpf") != std::string::npos || id == "rainrate") return true; // precip accum/rate

@@ -4,6 +4,12 @@ The `stratoform-l2` daemon provides a RESTful Admin API unless it is started wit
 
 ### Base URL: `http://127.0.0.1:13480/api/`
 
+Every `POST` must send `Content-Type: application/json` (also for
+`/api/pause` and `/api/resume`, with a body such as `{}`); other content types
+get `415`. Requests from web pages are refused (`403`) unless their origin is
+listed in `SC_ADMIN_CORS_ORIGINS`, see
+[PORTS_AND_ENV.md](../PORTS_AND_ENV.md#all-daemons).
+
 ---
 
 ### Station Management

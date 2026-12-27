@@ -4,6 +4,16 @@ The `stratoform-l3` daemon provides a RESTful Admin API by default. It can be di
 
 ### Base URL: `http://127.0.0.1:13481/api/`
 
+Every `POST` must send `Content-Type: application/json` (also for
+`/api/pause` and `/api/resume`, with a body such as `{}`); other content types
+get `415`. Requests from web pages are refused (`403`) unless their origin is
+listed in `SC_ADMIN_CORS_ORIGINS`, see
+[PORTS_AND_ENV.md](../PORTS_AND_ENV.md#all-daemons). Example:
+
+```bash
+curl -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:13481/api/pause
+```
+
 ---
 
 ### Station Management
@@ -34,6 +44,9 @@ The `stratoform-l3` daemon provides a RESTful Admin API by default. It can be di
     "disk_usage_gb": 4.52,
     "disk_usage_mb": 4628,
     "frame_count": 125,
+    "fetch_retries_exhausted": 0,
+    "fetch_retries_pending": 1,
+    "fetch_retries_total": 3,
     "frames_failed": 2,
     "frames_fetched": 123,
     "last_fetch_timestamp": 1708892143000,
@@ -41,6 +54,12 @@ The `stratoform-l3` daemon provides a RESTful Admin API by default. It can be di
     "uptime_seconds": 3600
 }
 ```
+- `frames_failed` counts every failed attempt. In S3 polling mode a failed
+  download is retried up to 4 times (after 15, 30, 60 and 120 s):
+  `fetch_retries_pending` are waiting, `fetch_retries_total` have been
+  re-queued, and `fetch_retries_exhausted` were given up (those frames are
+  missing; each is logged as "Giving up on ..."). SQS mode leaves the message
+  unacked instead, so SQS redelivers it.
 
 #### `GET /api/status`
 - **Description**: Get current service operational status.
@@ -77,9 +96,8 @@ The `stratoform-l3` daemon provides a RESTful Admin API by default. It can be di
 ### Storage Management
 
 #### `POST /api/storage/path`
-- **Description**: Change the base directory where processed radar frames are stored.
-- **Body**: `{"path": "/path/to/new/storage"}`
-- **Response**: `{"success": true, "path": "/path/to/new/storage"}`
+- **Description**: Not supported. The data directory is fixed for the life of the process; restart with `--data-dir` to change it.
+- **Response**: `{"error": "Changing the data directory at runtime is not supported; ...", "path": "/current/data/dir"}`
 
 ---
 

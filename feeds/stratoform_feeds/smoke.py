@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
 from .common import *  # noqa: F401,F403
-from .common import _geojson_out, log
+from .common import _geojson_out, _partial_out, log
 from .hazards import arcgis
 
 WFIGS_POINTS = ("https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/"
@@ -31,8 +31,7 @@ def build_fire_incidents():
                    outFields="IncidentName,IncidentSize,PercentContained,IncidentTypeCategory,"
                              "FireDiscoveryDateTime,ModifiedOnDateTime_dt,POOState,POOCounty,"
                              "FireCause,TotalIncidentPersonnel,UniqueFireIdentifier,"
-                             "ContainmentDateTime,IncidentManagementOrganization",
-                   resultRecordCount=4000)
+                             "ContainmentDateTime,IncidentManagementOrganization")
     feats = []
     for f in flist:
         g = f.get("geometry")
@@ -82,6 +81,10 @@ def build_fire_incidents():
 # ------------------------------------------------------------ HMS fire points
 
 HMS_CELL = 0.03     # degrees: detections closer than this merge into one hotspot
+# UTC hour by which today's HMS fire file should be on the server. Before it a
+# missing file is normal (yesterday's still covers the last 24 h); after it the
+# layer would thin out over the day, so a missing file fails the job.
+HMS_TODAY_DUE_HOUR = 8
 
 
 def _hms_day_url(kind, day):
@@ -95,6 +98,7 @@ def build_hms_fire():
     satellites, analyst quality controlled). Repeat detections of one spot
     (GOES scans every 5-10 minutes) merge into one hotspot per 0.03° cell."""
     now = datetime.now(timezone.utc)
+    missing = None
     cells = {}
     ok = 0
     for back in (1, 0):
@@ -102,7 +106,13 @@ def build_hms_fire():
         try:
             text = http_get(_hms_day_url("fire", day), timeout=90).decode("utf-8", "replace")
         except Exception as e:  # noqa: BLE001 - today's file may not exist yet
-            log.info("HMS fire %s: %s", day, e)
+            if back == 0 and now.hour >= HMS_TODAY_DUE_HOUR:
+                raise RuntimeError(f"today's HMS fire file ({day}) unavailable at {now:%H}Z: {e}") from e
+            if back == 0:
+                log.info("HMS fire %s: %s (not due before %02dZ)", day, e, HMS_TODAY_DUE_HOUR)
+            else:
+                log.warning("HMS fire %s: %s", day, e)
+                missing = f"yesterday's HMS file ({day}) unavailable"
             continue
         ok += 1
         for row in text.splitlines()[1:]:
@@ -147,7 +157,10 @@ def build_hms_fire():
                         "Source: NOAA Hazard Mapping System"),
             _color="#ff3b1f", n=n, frp=round(cell["frp"], 1), age=age))
     feats.sort(key=lambda f: -f["properties"]["age"])
-    return _geojson_out(fc(feats))
+    out = fc(feats)
+    if missing:
+        out["partial"] = missing
+    return _partial_out(out)
 
 
 # ------------------------------------------------------------ HMS smoke plumes

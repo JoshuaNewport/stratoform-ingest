@@ -10,7 +10,8 @@ downloads only the GRIB2 messages it needs by byte range (AWS
 `noaa-hrrr-bdp-pds` / `noaa-gfs-bdp-pds` / `noaa-rrfs-ops-pds` /
 `noaa-gefs-pds`, NOMADS as fallback), decodes them in memory with ecCodes,
 maps them onto a regular latitude/longitude grid and writes one Cartesian
-frame per product (16-bit for CAPE, CIN, helicity, precipitation, pressure and
+frame per product (16-bit for CAPE, CIN, helicity, precipitation and its rate,
+smoke, lightning, snow depth, pressure and
 the like, 8-bit otherwise). HRRR and RRFS: their Lambert conformal grids
 reprojected (bilinear, 0.04°) over CONUS. GFS: its own 0.25° points over
 0-75°N, 180-20°W (North America, the eastern Pacific and the Atlantic
