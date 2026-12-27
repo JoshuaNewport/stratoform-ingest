@@ -930,7 +930,8 @@ std::pair<size_t, size_t> BackgroundFrameFetcher::refresh() {
 
     // Convert to UTC calendar time
     std::time_t t = std::chrono::system_clock::to_time_t(now);
-    std::tm utc = *std::gmtime(&t);
+    std::tm utc{};
+    gmtime_r(&t, &utc);
 
     // Compute today's UTC midnight
     utc.tm_hour = 0;
@@ -1048,7 +1049,8 @@ std::tuple<bool, size_t, size_t, std::chrono::system_clock::time_point> Backgrou
         const auto cutoff = std::chrono::system_clock::now() - std::chrono::hours(lookback_hours);
         if (cutoff > date && get_date_key(cutoff) == date_key) {
             std::time_t ct = std::chrono::system_clock::to_time_t(cutoff);
-            std::tm ctm = *std::gmtime(&ct);
+            std::tm ctm{};
+            gmtime_r(&ct, &ctm);
             char buf[32];
             std::strftime(buf, sizeof(buf), "%Y_%m_%d_%H_%M_%S", &ctm);
             start_after = get_s3_station_id(station) + "_" + product + "_" + buf;
@@ -1445,8 +1447,15 @@ bool BackgroundFrameFetcher::fetch_and_process(const DiscoveryItem& item) {
             // visible pixel of this single-site reflectivity frame. No MRMS
             // footprint is required; the nearest typed 0.02-degree consensus
             // cell supplies the class and local reflectivity supplies the mask.
+            // set_config() reassigns config_ from the admin thread: copy the
+            // path under the lock instead of reading the string unlocked.
+            std::string mrms_data_dir;
+            {
+                std::lock_guard<std::mutex> cfg_lock(config_mutex_);
+                mrms_data_dir = config_.mrms_data_dir;
+            }
             try {
-                generateSingleSitePrecipType(*storage_, config_.mrms_data_dir, frame, captured_station,
+                generateSingleSitePrecipType(*storage_, mrms_data_dir, frame, captured_station,
                                              captured_timestamp);
             } catch (const std::exception& e) {
                 log_error("Single-site precipitation type failed for " +
@@ -1533,7 +1542,8 @@ std::string BackgroundFrameFetcher::get_prefix(
     }
 
     std::time_t t = std::chrono::system_clock::to_time_t(date);
-    std::tm tm = *std::gmtime(&t);
+    std::tm tm{};
+    gmtime_r(&t, &tm);
 
     std::stringstream ss;
     ss << station_s3 << "_" << product << "_"
@@ -1543,7 +1553,8 @@ std::string BackgroundFrameFetcher::get_prefix(
 
 std::string BackgroundFrameFetcher::get_date_key(std::chrono::system_clock::time_point date) const {
     std::time_t t = std::chrono::system_clock::to_time_t(date);
-    std::tm tm = *std::gmtime(&t);
+    std::tm tm{};
+    gmtime_r(&t, &tm);
     char buf[16];
     std::strftime(buf, sizeof(buf), "%Y_%m_%d", &tm);
     return std::string(buf);
