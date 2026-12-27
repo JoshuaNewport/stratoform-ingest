@@ -43,6 +43,7 @@ build/release/bin/stratoform-models --once --models rrfs --data-dir /tmp/models
 --gfs-step N          Hours between GFS frames, 3 or 6 (default 6)
 --threads N           Parallel byte-range downloads (default 8)
 --nomads-only         Skip the AWS buckets (or SC_MODELS_NOMADS_ONLY=1)
+--products LIST       Only these product ids, e.g. snow06,frzr06 (testing)
 ```
 
 A pass works newest run first and fills in any hour a kept run lacks; an hour
@@ -165,6 +166,12 @@ temperature, °F), `wind10`, `gust`, `mslp` (PRMSL), `hpbl`, `h500`, `h700`,
 `qpf06` (6-hour precipitation, in), `qpftot`, `pwat`, `prate`, `ptype`, `snod`,
 `cpofp`, `cloud`, `lcdc`, `mcdc`, `hcdc`, `vis`, `ceiling`.
 
+The GFS files have no snowfall or ice accumulation, so two are derived:
+`snow06` (3190: the last 6 hours' APCP times the share of those hours CSNOW
+held, the "ave" CSNOW field, at 10:1, in) and `frzr06` (3191: the same with
+CFRZR, inches of liquid, the most ice that could accrue). Like `qpf06` they are
+only written on 6-hour marks (at F003 the files carry 0-3 h amounts).
+
 Pressure levels (for soundings and cross sections): `t`, `rh`, `wind`, `wdir`
 at 1000-10 mb as `pgrb2.0p25` carries them. It has no dewpoint aloft (the app
 derives it from RH), none of the 875/825/775/725/225/175/125 mb levels, and no
@@ -182,6 +189,7 @@ units as HRRR:
 
 `refc`, `t2m`, `td2m`, `rh2m`, `wind10`, `wdir10`, `gust`, `mslp` (MSLET; RRFS
 has no MSLMA), `sbcape`, `mlcape`, `sbcin`, `pwat`, `qpf01`, `ptype`, `cloud`,
+`snowtot` (4016, ASNOW since the run started, in; RRFS has no FRZR total),
 and `t`, `td`, `rh`, `wind`, `wdir` at every level 1000-100 mb.
 
 ## GEFS products
@@ -192,7 +200,9 @@ newest two runs kept. Fields come from the 0.25° `pgrb2s` files, then the 0.5°
 `pgrb2a` files for the levels the first lack. Codes 5001 up:
 
 `t2m`, `td2m`, `rh2m`, `wind10`, `wdir10`, `gust`, `mslp` (PRMSL), `sbcape`,
-`pwat`, `qpf06`, `cloud` (total cloud cover averaged over the last 6 hours, the
+`pwat`, `qpf06`, `snow06` and `frzr06` (5012, 5013: as the GFS ones, from the
+mean APCP and the mean CSNOW / CFRZR share, so an approximation of the members'
+mean), `cloud` (total cloud cover averaged over the last 6 hours, the
 only form GEFS has; no F000), `t` and `rh` at 1000/925/850/700/500/250/200/100
 mb, `wind` and `wdir` also at 400/300 mb.
 

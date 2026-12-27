@@ -119,6 +119,8 @@ enum class Combine {
     Lapse,   // lapse rate, C/km: fields T lower, T upper, Z lower, Z upper
     FeelsLike,  // deg F from T (K), RH (%), u, v (m/s): wind chill / heat index
     Wdir,       // meteorological wind direction (degrees from) from U/V
+    Mask,       // first times the second clamped to 0..1 (precipitation x the
+                // share of the step a categorical type such as CSNOW held)
 };
 
 struct ProductSpec {
@@ -197,6 +199,7 @@ double combine(const ProductSpec& p, const double* v) {
         return dz > 0.1 ? (v[0] - v[1]) / dz : std::nan("");
     }
     case Combine::FeelsLike: return feelsLike(v);
+    case Combine::Mask: return v[0] * std::clamp(v[1], 0.0, 1.0);
     case Combine::Wdir: {
         // Meteorological "from" direction (degrees) from U/V components.
         const double spd = std::hypot(v[0], v[1]);
@@ -628,6 +631,12 @@ const std::vector<ProductSpec>& gfsProducts() {
         {"ptype", 3140, {{"CRAIN", "surface"}, {"CSNOW", "surface"}, {"CICEP", "surface"}, {"CFRZR", "surface"}},
          Combine::PType, 1.0, 0.0, 0.0f, 5.0f, 0.5},
         {"snod", 3141, {{"SNOD", "surface"}}, Combine::None, kInPerM, 0.0, 0.0f, 200.0f, -1e9},
+        // The GFS files carry no snowfall or ice accumulation: the last 6 h of
+        // precipitation times the share of those hours the categorical type
+        // held (CSNOW / CFRZR averaged over the step). Snow at 10:1, inches;
+        // freezing rain as inches of liquid, the upper bound of ice accrual.
+        {"snow06", 3190, {{"APCP", "surface", "acc1"}, {"CSNOW", "surface", "ave"}}, Combine::Mask, kInPerMm * 10.0, 0.0, 0.0f, 60.0f, -1e9},
+        {"frzr06", 3191, {{"APCP", "surface", "acc1"}, {"CFRZR", "surface", "ave"}}, Combine::Mask, kInPerMm, 0.0, 0.0f, 4.0f, -1e9},
         {"cpofp", 3142, {{"CPOFP", "surface"}}, Combine::None, 1.0, 0.0, 0.0f, 100.0f, -1e9},
         // --- clouds
         {"cloud", 3143, {{"TCDC", "entire atmosphere"}}, Combine::None, 1.0, 0.0, 0.0f, 100.0f, -1e9},
@@ -657,6 +666,8 @@ const std::vector<ProductSpec>& rrfsProducts() {
         {"pwat", 4012, {{"PWAT", kColumn}}, Combine::None, kInPerMm, 0.0, 0.0f, 4.0f, -1e9},
         {"qpf01", 4013, {{"APCP", "surface", "acc1"}}, Combine::None, kInPerMm, 0.0, 0.0f, 12.0f, -1e9},
         {"ptype", 4014, {{"CRAIN", "surface"}, {"CSNOW", "surface"}, {"CICEP", "surface"}, {"CFRZR", "surface"}}, Combine::PType, 1.0, 0.0, 0.0f, 5.0f, 0.5},
+        // Snowfall since the run started (variable density), inches
+        {"snowtot", 4016, {{"ASNOW", "surface", "accrun"}}, Combine::None, kInPerM, 0.0, 0.0f, 150.0f, -1e9},
         {"cloud", 4015, {{"TCDC", kColumn}}, Combine::None, 1.0, 0.0, 0.0f, 100.0f, -1e9},
         {"t1000", 4100, {{"TMP", "1000 mb"}}, Combine::None, 1.0, -273.15, -110.0f, 60.0f, -1e9},
         {"td1000", 4101, {{"DPT", "1000 mb"}}, Combine::None, 1.0, -273.15, -140.0f, 40.0f, -1e9},
@@ -825,6 +836,10 @@ const std::vector<ProductSpec>& gefsMeanProducts() {
         {"sbcape", 5008, {{"CAPE", "surface"}}, Combine::None, 1.0, 0.0, 0.0f, 10000.0f, -1e9},
         {"pwat", 5009, {{"PWAT", kColumn}}, Combine::None, kInPerMm, 0.0, 0.0f, 4.0f, -1e9},
         {"qpf06", 5010, {{"APCP", "surface", "acc1"}}, Combine::None, kInPerMm, 0.0, 0.0f, 20.0f, -1e9},
+        // As the GFS: mean precipitation times the mean share of the step that
+        // was snow / freezing rain (an approximation of the members' mean).
+        {"snow06", 5012, {{"APCP", "surface", "acc1"}, {"CSNOW", "surface", "ave"}}, Combine::Mask, kInPerMm * 10.0, 0.0, 0.0f, 60.0f, -1e9},
+        {"frzr06", 5013, {{"APCP", "surface", "acc1"}, {"CFRZR", "surface", "ave"}}, Combine::Mask, kInPerMm, 0.0, 0.0f, 4.0f, -1e9},
         {"cloud", 5011, {{"TCDC", "entire atmosphere", "ave"}}, Combine::None, 1.0, 0.0, 0.0f, 100.0f, -1e9},
         {"t1000", 5100, {{"TMP", "1000 mb"}}, Combine::None, 1.0, -273.15, -110.0f, 60.0f, -1e9},
         {"rh1000", 5102, {{"RH", "1000 mb"}}, Combine::None, 1.0, 0.0, 0.0f, 100.0f, -1e9},
@@ -881,6 +896,7 @@ struct Options {
     int gfsStep = 3;            // GFS forecast hours every 6 h
     int downloadThreads = 8;
     bool nomadsOnly = false;
+    std::set<std::string> products;   // empty: every product (--products limits, for testing)
 };
 
 // One model: where its files are, its grid, runs and products.
@@ -1054,7 +1070,8 @@ void printUsage(const char* argv0) {
         << "  --gfs-step N          Hours between GFS frames, 3 or 6 (default: 6; 6-hour\n"
         << "                        precipitation is only written on 6-hour steps)\n"
         << "  --threads N           Parallel byte-range downloads (default: 8)\n"
-        << "  --nomads-only         Skip the AWS bucket\n";
+        << "  --nomads-only         Skip the AWS bucket\n"
+        << "  --products LIST       Only these product ids, e.g. snow06,frzr06 (testing)\n";
 }
 
 bool parseOptions(int argc, char** argv, Options& o) {
@@ -1086,6 +1103,11 @@ bool parseOptions(int argc, char** argv, Options& o) {
                 for (std::string m; std::getline(ss, m, ',');)
                     if (m == "hrrr" || m == "gfs" || m == "rrfs" || m == "gefs") o.models.insert(m);
                 if (o.models.empty()) { logError("--models: hrrr,gfs,rrfs,gefs"); return false; }
+            }
+            else if (arg == "--products" && next(v)) {
+                std::stringstream ss(v);
+                for (std::string pr; std::getline(ss, pr, ',');)
+                    if (!pr.empty()) o.products.insert(pr);
             }
             else if (arg == "--threads" && next(v)) o.downloadThreads = std::clamp(std::stoi(v), 1, 32);
             else {
@@ -1588,7 +1610,8 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
     const std::set<std::string> have = indexedProducts(db, m.station, run, fileName);
     std::vector<const ProductSpec*> wanted;
     for (const auto& p : *m.products)
-        if (!have.count(p.id) && (fh > 0 || hasF00(p))) wanted.push_back(&p);
+        if (!have.count(p.id) && (fh > 0 || hasF00(p)) && (o.products.empty() || o.products.count(p.id)))
+            wanted.push_back(&p);
     if (wanted.empty()) return HourResult::Written;
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -1825,6 +1848,8 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
             if (id.rfind("srh", 0) == 0) return true;
             if (id.find("qpf") != std::string::npos || id == "rainrate") return true; // precip accum/rate
             if (id.find("acc") != std::string::npos) return true; // snow/sleet/frzr acc
+            // Storm totals: 8 bits would step snow in 0.6" and ice in 0.02".
+            if (id == "snowtot" || id == "frzrtot" || id == "snow06" || id == "frzr06") return true;
             return false;
         };
         const bool use16 = needs16(*p);
