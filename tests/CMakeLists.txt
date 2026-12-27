@@ -67,5 +67,7 @@ endif()
 
 # ----------------------------------------------------------- Level III ----
 if(SCI_BUILD_L3)
+    find_package(ZLIB REQUIRED)
     sci_add_test(l3_unit_retention l3/test_retention.cpp LIBS sci_core sci_l3 ${SCI_SQLITE3_TARGET})
+    sci_add_test(l3_unit_parser_short_input l3/test_parser_short_input.cpp LIBS sci_core sci_l3 ZLIB::ZLIB)
 endif()
