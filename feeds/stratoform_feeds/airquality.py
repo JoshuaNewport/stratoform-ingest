@@ -254,6 +254,20 @@ def _uv_names(area):
             if len(n) > 2 and not any(w in n.lower() for w in UV_SKIP)]
 
 
+def _is_unknown_city_error(e):
+    """True for the answer Envirofacts gives a city name it has no forecast
+    rows for: HTTP 500 with {"error": "'NoneType' object has no attribute
+    'get'"}. It used to send the same body with a 200. Any other 5xx, or a 500
+    with a different body, is still an outage and counts as a failure."""
+    if e.code != 500:
+        return False
+    try:
+        body = json.loads(e.read(4096) or b"")
+    except (ValueError, OSError):
+        return False
+    return isinstance(body, dict) and "NoneType" in str(body.get("error", ""))
+
+
 def _uv_city(city, state, off):
     """Hourly forecast rows for one city: list, [] if Envirofacts does not know
     the name, NOT_POSTED on a 404, None on failure. Raises RateLimited."""
@@ -262,7 +276,11 @@ def _uv_city(city, state, off):
         raw = http_get(url, timeout=40, attempts=2)
     except urllib.error.HTTPError as e:
         log.debug("uv %s, %s: %s", city, state, e)
-        return NOT_POSTED if e.code == 404 else None
+        if e.code == 404:
+            return NOT_POSTED
+        if _is_unknown_city_error(e):
+            return []
+        return None
     except Exception as e:  # noqa: BLE001
         log.debug("uv %s, %s: %s", city, state, e)
         return None

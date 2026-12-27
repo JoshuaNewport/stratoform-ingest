@@ -123,10 +123,13 @@ class BuildUv(unittest.TestCase):
         self.assertEqual(len(json.loads(out["geojson"])["features"]), 6)
 
 
-def http_error(code):
+def http_error(code, body=b'{"error": "not found"}'):
     def raiser(url, timeout=40, **_):
-        raise urllib.error.HTTPError(url, code, "x", {}, io.BytesIO(b'{"error": "not found"}'))
+        raise urllib.error.HTTPError(url, code, "x", {}, io.BytesIO(body))
     return raiser
+
+
+UNKNOWN_CITY_500 = b'{"error": "\'NoneType\' object has no attribute \'get\'"}'
 
 
 class UvCity(unittest.TestCase):
@@ -137,6 +140,39 @@ class UvCity(unittest.TestCase):
     def test_server_error_is_failure(self):
         with mock.patch.object(aq, "http_get", http_error(503)):
             self.assertIsNone(aq._uv_city("Denver", "CO", -7))
+
+    def test_unknown_city_500_is_unknown(self):
+        # Envirofacts answers a name it has no rows for with this 500.
+        with mock.patch.object(aq, "http_get", http_error(500, UNKNOWN_CITY_500)):
+            self.assertEqual(aq._uv_city("Adirondacks", "NY", -5), [])
+
+    def test_other_500s_are_failures(self):
+        for body in (b'{"error": "database unavailable"}', b"<html>Internal Server Error</html>", b""):
+            with self.subTest(body=body), mock.patch.object(aq, "http_get", http_error(500, body)):
+                self.assertIsNone(aq._uv_city("Denver", "CO", -7))
+        with mock.patch.object(aq, "http_get", http_error(503, UNKNOWN_CITY_500)):
+            self.assertIsNone(aq._uv_city("Denver", "CO", -7))
+
+
+class BuildUvUnknownNames(unittest.TestCase):
+    setUp, tearDown, cands = BuildUv.setUp, BuildUv.tearDown, BuildUv.cands
+
+    def test_unknown_names_do_not_fail_a_run_with_a_fresh_cache(self):
+        # Every known city already has today's forecast; only names Envirofacts
+        # does not know are left to ask. The run publishes and marks them unknown.
+        now = datetime.now(timezone.utc)
+        today = (now - timedelta(hours=6)).date().isoformat()
+        cands = self.cands(8)
+        keys = sorted(cands)
+        cache = {k: {"name": f"City{i}", "hours": uv_hours(today, -6), "lat": 38.0, "lon": -97.0}
+                 for i, k in enumerate(keys[:2])}
+        (Path(self.tmp.name) / "uv_cities.json").write_text(json.dumps(cache))
+        with mock.patch.object(aq, "_uv_candidates", lambda now: cands), \
+                mock.patch.object(aq, "http_get", http_error(500, UNKNOWN_CITY_500)):
+            out = aq.build_uv()
+        self.assertEqual(len(json.loads(out["geojson"])["features"]), 2)
+        saved = json.loads((Path(self.tmp.name) / "uv_cities.json").read_text())
+        self.assertTrue(all("unknownUntil" in saved[k] for k in keys[2:]))
 
 
 class BuildUvNotPosted(unittest.TestCase):
