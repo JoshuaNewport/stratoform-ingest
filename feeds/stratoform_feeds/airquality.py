@@ -9,6 +9,7 @@ disclaimer: the numbers are preliminary and not checked; the app says so.
 import csv
 import io
 import json
+import urllib.error
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote
 
@@ -56,12 +57,17 @@ def _int(s):
 
 # ------------------------------------------------------------ AQI at monitors
 
+AQI_NOW_MAX_BACK = 3
+
 def build_aqi_now():
     """The newest complete hour of AirNow HourlyAQObs: every active monitor
     with an AQI, overall AQI = the highest of its pollutants."""
     now = datetime.now(timezone.utc)
     text, hour = None, None
-    for back in range(1, 7):
+    # AirNow posts an hour's file 30-90 minutes after it ends. Older than
+    # AQI_NOW_MAX_BACK hours is no longer "current": fail the job (the last
+    # file stays, its "generated" stops advancing, status.json shows why).
+    for back in range(1, AQI_NOW_MAX_BACK + 1):
         h = now - timedelta(hours=back)
         url = f"{AIRNOW}{h:%Y}/{h:%Y%m%d}/HourlyAQObs_{h:%Y%m%d%H}.dat"
         try:
@@ -73,7 +79,7 @@ def build_aqi_now():
             text, hour = raw.decode("utf-8", "replace"), h.replace(minute=0, second=0, microsecond=0)
             break
     if text is None:
-        raise RuntimeError("no AirNow HourlyAQObs file in the last 6 hours")
+        raise RuntimeError(f"no AirNow HourlyAQObs file in the last {AQI_NOW_MAX_BACK} hours")
     feats = []
     for r in csv.DictReader(io.StringIO(text)):
         if r.get("Status") and r["Status"] != "Active":
@@ -205,10 +211,25 @@ def build_aqi_forecast():
 CACHE_DIR = None
 UV_PER_RUN = 400
 UV_PAUSE = 1.0
+# A run whose requests mostly fail (Envirofacts down) fails the job, once it
+# has asked at least this many.
+UV_MIN_ASKED_TO_JUDGE = 5
 
 
 class RateLimited(Exception):
     pass
+
+
+class _NotPosted:
+    """Envirofacts answered 404 "could not be found": no hourly forecast for
+    that name right now (between the end of one day's forecast and the next,
+    or a name it does not know). Not a failure of the service."""
+
+    def __bool__(self):
+        return False
+
+
+NOT_POSTED = _NotPosted()
 
 
 UV_SUFFIXES = (" metro area", " metropolitan area", " metro", " area", " region")
@@ -235,10 +256,13 @@ def _uv_names(area):
 
 def _uv_city(city, state, off):
     """Hourly forecast rows for one city: list, [] if Envirofacts does not know
-    the name, None on failure. Raises RateLimited."""
+    the name, NOT_POSTED on a 404, None on failure. Raises RateLimited."""
     url = ENVIROFACTS_UV.format(city=quote(city, safe=""), state=quote(state, safe=""))
     try:
         raw = http_get(url, timeout=40, attempts=2)
+    except urllib.error.HTTPError as e:
+        log.debug("uv %s, %s: %s", city, state, e)
+        return NOT_POSTED if e.code == 404 else None
     except Exception as e:  # noqa: BLE001
         log.debug("uv %s, %s: %s", city, state, e)
         return None
@@ -350,6 +374,23 @@ def _uv_candidates(now):
     return out
 
 
+def _uv_is_today(hours, now, grace_hours=3):
+    """True when a city's forecast is for its local today. The local offset
+    comes from the first hour's UTC and local times; without it, the last
+    forecast hour must be within `grace_hours` of now."""
+    first = hours[0]
+    day = first.get("local", "")[:10]
+    if first.get("t") is not None:
+        try:
+            local = datetime.fromisoformat(first["local"])
+        except ValueError:
+            return False
+        off = local - datetime.fromtimestamp(first["t"], timezone.utc).replace(tzinfo=None)
+        return day == (now.replace(tzinfo=None) + off).date().isoformat()
+    last = hours[-1].get("t")
+    return last is not None and last >= now.timestamp() - grace_hours * 3600
+
+
 def build_uv():
     """Hourly UV index forecast (NOAA CPC / EPA, via EPA Envirofacts) for the
     US cities in _uv_candidates whose name Envirofacts knows."""
@@ -357,7 +398,7 @@ def build_uv():
     now = datetime.now(timezone.utc)
     cands = _uv_candidates(now)
     cache = _load_uv_cache()      # key -> {name, hours, lat, lon} or {unknownUntil}
-    asked, limited = 0, False
+    asked, failures, limited = 0, 0, False
     for key, c in sorted(cands.items()):
         ent = cache.get(key, {})
         today = (now + timedelta(hours=c["off"])).date().isoformat()
@@ -381,7 +422,10 @@ def build_uv():
             if hours:
                 got = (name, hours)
                 break
-            failed = failed or hours is None
+            if hours is None:
+                failures += 1
+            # No answer either way: ask again next run, don't mark unknown.
+            failed = failed or hours is None or hours is NOT_POSTED
         if limited:
             continue
         if got:
@@ -390,6 +434,8 @@ def build_uv():
             # Not a city Envirofacts knows by that name: ask again in 3 days.
             cache[key] = {"unknownUntil": (now + timedelta(days=3)).isoformat()}
     _save_uv_cache(cache)
+    if asked >= UV_MIN_ASKED_TO_JUDGE and failures * 2 > asked:
+        raise RuntimeError(f"{failures} of {asked} Envirofacts UV requests failed")
 
     feats = []
     for key, ent in cache.items():
@@ -397,8 +443,10 @@ def build_uv():
         if not hours:
             continue
         state = key.split("|", 1)[1]
-        # Drop forecasts more than a day old.
-        if hours[-1].get("t") and hours[-1]["t"] < now.timestamp() - 86400:
+        # Only a forecast for the city's local today: the app labels it
+        # "today", and a city not re-asked yet (rate limit, Envirofacts down)
+        # drops out at its midnight rather than show yesterday's.
+        if not _uv_is_today(hours, now):
             continue
         mx = max(h["uv"] for h in hours)
         peak = [h for h in hours if h["uv"] == mx]
