@@ -2015,6 +2015,7 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
         const fs::path tmp = fs::path(finalPath.string() + ".tmp");
         if (!RdaWriter::Write(tmp.string(), frame)) {
             logError("RdaWriter failed for " + finalPath.string());
+            fs::remove(tmp, ec);  // never leave a partial frame behind
             return false;
         }
         fs::rename(tmp, finalPath, ec);
