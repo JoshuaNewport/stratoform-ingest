@@ -98,6 +98,7 @@ None are needed in normal operation. Each is `SC_` plus its deprecated
 | Variable | Meaning |
 | --- | --- |
 | `SC_MRMS_NCEP_ONLY` | Read MRMS and HRRR from NCEP/NOMADS HTTPS only, skipping the `noaa-mrms-pds` / `noaa-hrrr-bdp-pds` S3 buckets |
+| `SC_MRMS_STALE_MINUTES` | Age (default 10) past which the newest reflectivity / PrecipFlag key on S3 counts as stalled: the daemon logs an error and tries NCEP, using whichever is newer |
 | `SC_MRMS_SKIP_HRRR` | Skip all HRRR fetching (precipitation type then uses MRMS and METARs only) |
 | `SC_MRMS_SKIP_METAR` | Skip METAR votes and fact-checks |
 | `SC_MRMS_SKIP_OBS_PASS` | Diagnostics only: turn off the METAR ground-truth and observation-corrected wet-bulb pass, for A/B comparison |
