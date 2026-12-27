@@ -92,7 +92,7 @@ class Runner:
             for fid, interval, fn in module.JOBS:
                 self.jobs.append([fid, interval, fn, 0.0, False])
 
-    def _record(self, fid, ok, detail, seconds):
+    def _record(self, fid, ok, detail, seconds, warning=None):
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self.status_lock:
             st = self.status.setdefault(fid, {})
@@ -101,6 +101,11 @@ class Runner:
             if ok:
                 st["lastSuccess"] = now
                 st.pop("error", None)
+                # A success that is missing some of its sources.
+                if warning:
+                    st["warning"] = str(warning)[:300]
+                else:
+                    st.pop("warning", None)
             else:
                 st["error"] = str(detail)[:300]
             snapshot = dict(self.status)
@@ -115,11 +120,15 @@ class Runner:
         t0 = time.time()
         try:
             out = fn()
+            warning = None
             if isinstance(out, dict):
                 self._write(fid, out)
-            self._record(fid, True, out if isinstance(out, str) else "", time.time() - t0)
+                warning = out.get("warning")
+            self._record(fid, True, out if isinstance(out, str) else "", time.time() - t0, warning)
             log.info("%s done in %.1fs%s", fid, time.time() - t0,
                      f" ({out})" if isinstance(out, str) else "")
+            if warning:
+                log.warning("%s partial: %s", fid, warning)
         except Exception as e:  # noqa: BLE001 - upstream failures vary widely
             log.warning("%s failed after %.1fs: %s", fid, time.time() - t0, e)
             self._record(fid, False, e, time.time() - t0)
