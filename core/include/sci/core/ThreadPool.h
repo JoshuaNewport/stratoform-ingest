@@ -34,13 +34,16 @@ public:
 
     void shutdown();
 
+    // Starts the workers again after shutdown(). No-op while running.
+    void restart();
+
     // Blocks until every queued/running task has completed (including any
     // submitted concurrently by other callers). Safe to call from any thread.
     void wait_until_idle();
 
     bool is_running() const { return !stop_.load(); }
 
-    size_t worker_count() const { return workers_.size(); }
+    size_t worker_count() const { return worker_count_; }
     size_t active_threads() const { return active_threads_.load(); }
     size_t pending_tasks() const {
         std::lock_guard<std::mutex> lock(queue_mutex_);
@@ -59,6 +62,10 @@ private:
     std::atomic<size_t> active_threads_{0};
     std::atomic<size_t> pending_{0};
     size_t max_queue_size_ = 0;
+    size_t worker_count_ = 0;
+    std::mutex lifecycle_mutex_;  // shutdown() / restart()
+
+    void spawn_workers();
 
     void worker_loop();
 };
