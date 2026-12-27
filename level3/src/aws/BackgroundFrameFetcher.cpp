@@ -717,16 +717,7 @@ void BackgroundFrameFetcher::discovery_loop() {
             // directory walk runs on the storage manager's own thread so it
             // never stalls discovery.
             if (++cleanup_counter_ >= CLEANUP_INTERVAL) {
-                int max_frames = sci::core::kClientFrameLimit;
-                int max_age = sci::core::kDefaultMaxFrameAgeHours;
-                {
-                    std::lock_guard<std::mutex> lock(config_mutex_);
-                    max_frames = config_.max_frames_per_station;
-                    max_age = config_.max_frame_age_hours;
-                }
-                // The client never reads more than kClientFrameLimit frames.
-                max_frames = std::min(max_frames, sci::core::kClientFrameLimit);
-                storage_->request_cleanup(max_frames, max_age);
+                request_storage_cleanup();
                 cleanup_counter_ = 0;
             }
         }
@@ -737,11 +728,41 @@ void BackgroundFrameFetcher::discovery_loop() {
     }
 }
 
+void BackgroundFrameFetcher::request_storage_cleanup() {
+    if (!storage_) return;
+    int max_frames = sci::core::kClientFrameLimit;
+    int max_age = sci::core::kDefaultMaxFrameAgeHours;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        max_frames = config_.max_frames_per_station;
+        max_age = config_.max_frame_age_hours;
+    }
+    // The client never reads more than kClientFrameLimit frames.
+    max_frames = std::min(max_frames, sci::core::kClientFrameLimit);
+    storage_->request_cleanup(max_frames, max_age);
+}
+
 void BackgroundFrameFetcher::sqs_poll_loop() {
     log_info("Level III SQS discovery loop started");
+    // Retention has to run here too: the S3 polling loop is the only other
+    // place that requests it, and it never runs in SQS mode. Same cadence as
+    // polling mode (every CLEANUP_INTERVAL scan intervals), but by the clock
+    // because one SQS receive can long-poll for up to 20 s.
+    auto last_cleanup = std::chrono::steady_clock::now();
     while (!should_stop_.load()) {
         poll_sqs_once();
         if (should_stop_.load()) break;
+
+        int scan_interval = 10;
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            scan_interval = std::max(1, config_.scan_interval_seconds);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_cleanup >= std::chrono::seconds(scan_interval * CLEANUP_INTERVAL)) {
+            request_storage_cleanup();
+            last_cleanup = now;
+        }
         // Brief pause between receives; ReceiveMessage already long-polls for up
         // to sqs_wait_time_seconds, so this only prevents a busy loop when the
         // queue is empty.

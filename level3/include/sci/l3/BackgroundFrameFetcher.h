@@ -199,6 +199,8 @@ private:
 
     // SQS push-mode discovery
     void sqs_poll_loop();
+    // Asks the storage manager to apply the frame count and age limits.
+    void request_storage_cleanup();
     void poll_sqs_once();
     void delete_sqs_message(const std::string& receipt_handle);
     std::vector<DiscoveryItem> parse_s3_event_notification(const std::string& body);
