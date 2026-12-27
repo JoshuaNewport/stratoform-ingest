@@ -7,6 +7,8 @@ outputs atomically under the data root, which the data server reads:
     <root>/status.json                  last success / error per job
     <root>/cache/                       slow-changing inputs (boundaries)
     <root>/glm/YYYYMMDD_HH0000.json.gz  GLM lightning, one file per UTC hour, last 24 h
+    <root>/swpc/                        NOAA SWPC aurora / Kp / solar wind (swpc.py)
+    <root>/verify/                      model verification at METAR sites (verify.py)
 
 The data root is chosen like the other ingest daemons (docs/PORTS_AND_ENV.md):
 --data-dir, else $SC_DATA_ROOT/feeds, else /srv/stratoform/data/feeds when
@@ -25,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import aviation, boundaries, glm, hazards
+from . import aviation, boundaries, glm, hazards, swpc, verify, airquality, smoke
 from .common import write_atomic, write_json
 
 log = logging.getLogger("feeds")
@@ -86,7 +88,7 @@ class Runner:
         self.status_lock = threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="feed")
         self.jobs = []      # [fid, interval, fn, next_due, running]
-        for module in (aviation, hazards, glm, boundaries):
+        for module in (aviation, hazards, glm, boundaries, swpc, verify, smoke, airquality):
             for fid, interval, fn in module.JOBS:
                 self.jobs.append([fid, interval, fn, 0.0, False])
 
@@ -169,7 +171,8 @@ class Runner:
 
     def loop(self, only=None, once=False):
         if only:
-            self.jobs = [j for j in self.jobs if j[0] in only]
+            # A job id, or its group ("swpc" runs swpc_ovation, swpc_rtsw, swpc_kp).
+            self.jobs = [j for j in self.jobs if j[0] in only or j[0].split("_")[0] in only]
         else:
             self.sweep()   # with --only the other layers' files are not stale
         futures = []
@@ -207,7 +210,7 @@ def main(argv=None):
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     if args.list:
-        for module in (aviation, hazards, glm, boundaries):
+        for module in (aviation, hazards, glm, boundaries, swpc, verify, smoke, airquality):
             for fid, interval, _fn in module.JOBS:
                 print(f"{fid:20s} every {interval}s")
         return 0
@@ -216,8 +219,12 @@ def main(argv=None):
     claim_root(root)
     log.info("data root %s (%s)", root, why)
     boundaries.CACHE_DIR = root / "cache"
+    airquality.CACHE_DIR = root / "cache"
     glm.DIR = root / "glm"
     glm.LATEST = root / "latest"
+    swpc.DIR = root / "swpc"
+    swpc.DIR.mkdir(parents=True, exist_ok=True)
+    verify.DIR = root / "verify"
     only = set(args.only.split(",")) if args.only else None
     Runner(root, max(1, args.workers)).loop(only, args.once)
     return 0

@@ -116,3 +116,5 @@ None are needed in normal operation. Each is `SC_` plus its deprecated
 | --- | --- |
 | `SC_FEEDS_WORKERS` | Jobs that may run at once (default 4; `--workers` wins) |
 | `SC_FEEDS_GLM_HOURS` | Hours of GLM lightning kept in `glm/` (default 24) |
+| `SC_FEEDS_SWPC_HOURS` | Hours of OVATION aurora forecasts kept in `swpc/ovation/` (default 6) |
+| `SC_FEEDS_SWPC_RTSW_HOURS` | Hours of real-time solar wind kept in `swpc/rtsw_*.json` (default 2) |

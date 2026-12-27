@@ -27,10 +27,32 @@ launcher in `<prefix>/bin`; `deploy/systemd/stratoform-feeds.service` runs it.
 | `nhc_outlook` | 15 min | NHC tropical weather outlook (NOAA map services) |
 | `rivers` | 15 min | NWPS gauges at action stage or above (NOAA map services) |
 | `fire_perims`, `fire_hotspots` | 15 / 30 min | NIFC WFIGS perimeters, NASA FIRMS VIIRS 24 h |
+| `fire_incidents` | 15 min | NIFC WFIGS incident points (IRWIN): name, acres, % contained, updated time |
+| `hms_fire`, `hms_smoke` | 30 / 30 min | NOAA OSPO Hazard Mapping System: fire detections of the last 24 h (merged per 0.03° cell), smoke plumes light/medium/heavy (today's, else yesterday's) |
+| `aqi_now` | 20 min | AirNow `HourlyAQObs` (newest hour): AQI per monitor, highest pollutant |
+| `aqi_forecast` | 60 min | AirNow `reportingarea.dat`: forecast category / AQI per reporting area and day |
+| `uv` | 30 min (each city once a day) | EPA Envirofacts hourly UV index forecast (NOAA CPC / EPA) for the US AirNow reporting-area cities; one request a second, rate limit respected, cache in `cache/uv_cities.json` |
 | `glm` | 1 min | GOES-19 / GOES-18 GLM flashes with times and footprint size, one file per UTC hour for the last 24 h (see below; public S3) |
+| `swpc_ovation`, `swpc_rtsw`, `swpc_kp` | 5 / 2 / 30 min | NOAA SWPC: OVATION aurora forecast (+ history of every forecast time, last 6 h), real-time solar wind and IMF (last 2 h), planetary Kp forecast (see below). `--only swpc` runs all three |
 | `cwa`, `fire_zones` | daily (file kept 30 days) | NWS AWIPS shapefiles |
+| `verify` | 20 min | Model verification for the app's "model trust": AWC METAR cache (aviationweather.gov, keyless) against the stratoform-models runs on disk (see below) |
 
 A failed job keeps its last good output and is retried within two minutes.
+
+Gridded smoke is not here: stratoform-models writes HRRR `smoke` (near-surface
+MASSDEN) and `smokecol` (COLMD) as .RDA. The data server answers
+`/api/feeds/airsun.json?lat=&lon=` from `aqi_now`, `aqi_forecast` and `uv`
+(nearest monitor within 60 km, forecast area and UV city within 150 km) for
+the app's Forecast tab.
+
+Upstream URLs:
+
+- `https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Incident_Locations_Current/FeatureServer/0/query`
+- `https://satepsanone.nesdis.noaa.gov/pub/FIRE/web/HMS/Fire_Points/Text/YYYY/MM/hms_fireYYYYMMDD.txt`
+- `https://satepsanone.nesdis.noaa.gov/pub/FIRE/web/HMS/Smoke_Polygons/KML/YYYY/MM/hms_smokeYYYYMMDD.kml`
+- `https://files.airnowtech.org/airnow/YYYY/YYYYMMDD/HourlyAQObs_YYYYMMDDHH.dat`
+- `https://files.airnowtech.org/airnow/today/reportingarea.dat`
+- `https://data.epa.gov/efservice/getEnvirofactsUVHOURLY/CITY/<city>/STATE/<st>/JSON`
 
 ## Output
 
@@ -43,6 +65,7 @@ feeds/
 ├── latest/<id>.geojson              vector layers (features carry _title, _body, _color, _label)
 ├── status.json                      last attempt, success and error per job
 ├── glm/YYYYMMDD_HH0000.json.gz       GLM lightning of one UTC hour, last 24 h
+├── swpc/                            NOAA SWPC space weather (aurora, Kp, solar wind)
 └── cache/                           converted boundary files
 ```
 
@@ -69,9 +92,57 @@ The data server answers `/api/feeds/glm.geojson?since=S&until=U` (Unix
 seconds; default the last hour) from these files, and the app asks for the
 range its radar loop needs and draws the 15 minutes before each frame.
 
+### SWPC space weather
+
+The app's aurora map layer, its point details and the Forecast tab's aurora
+section read these through the data server; the app never calls SWPC.
+
+```
+swpc/
+├── ovation_latest.json              OVATION forecast as SWPC publishes it (~0.9 MB)
+├── ovation/YYYYMMDD_HHMM.bin.gz     one per distinct forecast time, last SC_FEEDS_SWPC_HOURS:
+│                                    gzip of int64 LE forecast ms, int64 LE observation ms,
+│                                    then 360*181 bytes of chance 0..100
+│                                    (row = latitude -90..90, column = longitude 0..359 E)
+├── kp_forecast.json                 noaa-planetary-k-index-forecast.json as published
+├── rtsw_wind.json                   rtsw_wind_1m.json trimmed to the last 2 h, newest first
+└── rtsw_mag.json                    rtsw_mag_1m.json trimmed to the last 2 h, newest first
+```
+
+Data server routes: `/api/feeds/swpc/ovation_latest.json`,
+`/api/feeds/swpc/ovation_history.bin?hours=4&since=MS`,
+`/api/feeds/swpc/kp_forecast.json`, `/api/feeds/swpc/rtsw_wind.json`,
+`/api/feeds/swpc/rtsw_mag.json`. The history keeps building only while the
+daemon runs; after a fresh start it holds just the newest frame.
+
 ## Environment
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SC_FEEDS_WORKERS` | 4 | Jobs that may run at once (`--workers` wins) |
 | `SC_FEEDS_GLM_HOURS` | 24 | Hours of GLM lightning kept in `glm/` |
+| `SC_FEEDS_SWPC_HOURS` | 6 | Hours of OVATION forecasts kept in `swpc/ovation/` |
+| `SC_FEEDS_SWPC_RTSW_HOURS` | 2 | Hours of real-time solar wind kept in `swpc/rtsw_*.json` |
+
+## Model verification (`verify`)
+
+`<root>/verify/`. The model runs on disk last a few hours, so the job keeps
+its own history. Every run it stores the latest METAR of each North American
+site (`obs/YYYYMMDD.json`, 4 days), samples each model's 00z run of the day
+(HRRR, RRFS, GFS, GEFS mean: `t2m`, `wind10`, `qpf01`/`qpf06`, forecast hours
+1-36) at every site once the run is complete (`fcst/<MODEL>_YYYYMMDD.npz`),
+and once every site's local day is over (D+1 13z) scores it into
+`history/YYYYMMDD.json`: forecast and observed high and low, hourly
+temperature and wind errors, and precipitation yes/no. `scores.json` sums the
+last 30 days (`SC_FEEDS_VERIFY_DAYS`) per site and model and says how many
+days it has (`daysBack`). The models directory is `<data root>/models`, or
+`SC_MODELS_DIR`. About 0.6 MB of history per day for ~3200 sites.
+
+The data server answers `/api/feeds/verify.json?lat=&lon=` (the nearest site
+within 75 km) or `?station=ID`.
+
+```bash
+python3 -m stratoform_feeds.verify run   --data-dir <feeds root>          # one pass
+python3 -m stratoform_feeds.verify seed  --data-dir <feeds root> --days 14 # synthetic days marked "seeded" (testing only)
+python3 -m unittest discover -s feeds/tests                                # unit tests
+```
