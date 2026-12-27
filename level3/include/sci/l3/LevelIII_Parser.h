@@ -33,6 +33,16 @@ public:
 
     bool is_compressed() const { return compressed_; }
 
+    // True when the product is only a message header and PDB, with no
+    // symbology, graphic or tabular block. The RPG sends feature products
+    // (NMD, NTV, NHI, ...) like that when it detected nothing: a valid
+    // "none detected" product, not a parse failure.
+    bool has_no_data_blocks() const {
+        return message_header_.length_of_message <= 18 + 102 &&
+               pdb_.offset_to_symbology == 0 && pdb_.offset_to_graphic == 0 &&
+               pdb_.offset_to_tabular == 0;
+    }
+
 private:
     bool ParseWmoHeader(std::istream& is, WmoHeader& header);
     bool ParseCcbHeader(std::istream& is);
