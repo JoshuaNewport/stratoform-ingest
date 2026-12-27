@@ -3,6 +3,8 @@
 import json
 import logging
 import os
+import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -122,7 +124,8 @@ def _partial_out(collection):
 def write_atomic(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    # Unique per thread: two jobs finishing together must not share a tmp file.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     with open(tmp, "wb") as f:
         f.write(data)
     os.replace(tmp, path)
@@ -131,3 +134,37 @@ def write_atomic(path, data):
 def write_json(path, obj):
     write_atomic(path, json.dumps(obj, separators=(",", ":")).encode())
 
+
+
+# The app reads "generated" from the last 400 bytes of a feed response (like
+# validText), so it has to stay near the end of the file.
+GENERATED_TAIL = 400
+_GEN_RE = re.compile(rb'"generated"\s*:\s*"[^"]*"')
+
+
+def stamp_generated(body, when=None):
+    """Returns the GeoJSON bytes with a top-level "generated" in its last
+    GENERATED_TAIL bytes. `when` (ISO string) replaces the stamp; without it an
+    existing stamp in the tail is kept and a missing one is set to now."""
+    tail_start = max(0, len(body) - GENERATED_TAIL)
+    tail = body[tail_start:]
+    matches = list(_GEN_RE.finditer(tail))
+    if matches:
+        if when is None:
+            return body
+        m = matches[-1]
+        return (body[:tail_start + m.start()] + b'"generated":"' + when.encode() + b'"' +
+                body[tail_start + m.end():])
+    # Not in the tail: move (or add) it to the end of the collection.
+    col = json.loads(body)
+    old = col.pop("generated", None)
+    col["generated"] = when or old or iso_now()
+    return json.dumps(col, separators=(",", ":")).encode()
+
+
+def read_generated(body):
+    """The "generated" stamp from the tail of a GeoJSON body, or None."""
+    m = list(_GEN_RE.finditer(body[-GENERATED_TAIL:]))
+    if not m:
+        return None
+    return m[-1].group(0).split(b":", 1)[1].strip().strip(b'"').decode()

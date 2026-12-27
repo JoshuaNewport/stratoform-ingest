@@ -47,8 +47,12 @@ def build_sigmet():
             BLANK,
             (p.get("rawAirSigmet") or "").strip(),
         )
-        feats.append(feature(round_geom(f.get("geometry")), _title=title, _body=body,
-                             _color=color, _label=f"{hz}", hazard=hz))
+        props = {"_title": title, "_body": body, "_color": color, "_label": f"{hz}", "hazard": hz}
+        valid_to = parse_iso(p.get("validTimeTo"))
+        if valid_to is not None:
+            # Lets the app drop a SIGMET past its end even when this file is old.
+            props["validTo"] = int(valid_to.timestamp())
+        feats.append(feature(round_geom(f.get("geometry")), **props))
     return _geojson_out(fc(feats))
 
 

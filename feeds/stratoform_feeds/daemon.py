@@ -4,7 +4,7 @@ Each job runs on its own interval in a small thread pool and writes its
 outputs atomically under the data root, which the data server reads:
 
     <root>/latest/<id>.geojson          vector layers
-    <root>/status.json                  last success / error per job
+    <root>/status.json                  last attempt / success / failure per job
     <root>/cache/                       slow-changing inputs (boundaries)
     <root>/glm/YYYYMMDD_HH0000.json.gz  GLM lightning, one file per UTC hour, last 24 h
     <root>/swpc/                        NOAA SWPC aurora / Kp / solar wind (swpc.py)
@@ -17,6 +17,7 @@ writable, else $XDG_DATA_HOME/stratoform-ingest/feeds. It is marked with a
 """
 
 import argparse
+import json
 import logging
 import os
 import shutil
@@ -28,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import aviation, boundaries, glm, hazards, swpc, verify, airquality, smoke
-from .common import write_atomic, write_json
+from .common import iso_now, read_generated, stamp_generated, write_atomic
 
 log = logging.getLogger("feeds")
 
@@ -84,7 +85,9 @@ class Runner:
         self.root = root
         self.latest = root / "latest"
         self.latest.mkdir(parents=True, exist_ok=True)
-        self.status = {}
+        # Kept across restarts, so a job that failed before a restart (and its
+        # last success) is still visible until it runs again.
+        self.status = self._load_status()
         self.status_lock = threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="feed")
         self.jobs = []      # [fid, interval, fn, next_due, running]
@@ -92,8 +95,15 @@ class Runner:
             for fid, interval, fn in module.JOBS:
                 self.jobs.append([fid, interval, fn, 0.0, False])
 
-    def _record(self, fid, ok, detail, seconds, warning=None):
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    def _load_status(self):
+        try:
+            data = json.loads((self.root / "status.json").read_text())
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _record(self, fid, ok, detail, seconds, warning=None, generated=None):
+        now = iso_now()
         with self.status_lock:
             st = self.status.setdefault(fid, {})
             st["lastAttempt"] = now
@@ -101,30 +111,44 @@ class Runner:
             if ok:
                 st["lastSuccess"] = now
                 st.pop("error", None)
+                st.pop("failures", None)
+                if generated:
+                    st["generated"] = generated
                 # A success that is missing some of its sources.
                 if warning:
                     st["warning"] = str(warning)[:300]
                 else:
                     st.pop("warning", None)
             else:
+                # The job's last output stays on disk with its old "generated".
                 st["error"] = str(detail)[:300]
-            snapshot = dict(self.status)
-        write_json(self.root / "status.json", snapshot)
+                st["lastFailure"] = now
+                st["failures"] = st.get("failures", 0) + 1
+            # Serialize and write under the lock: other threads mutate the
+            # per-job dicts, and two writers must not interleave.
+            body = json.dumps(self.status, separators=(",", ":")).encode()
+            write_atomic(self.root / "status.json", body)
 
     def _write(self, fid, out):
-        if "geojson" in out:
-            write_atomic(self.latest / f"{fid}.geojson", out["geojson"])
+        """Writes the job's GeoJSON with a "generated" stamp in its tail (the
+        app reads it to show the layer's age). Returns the stamp."""
+        if "geojson" not in out:
+            return None
+        body = stamp_generated(out["geojson"], out.get("generated"))
+        write_atomic(self.latest / f"{fid}.geojson", body)
+        return read_generated(body)
 
     def _run(self, job):
         fid, _interval, fn = job[0], job[1], job[2]
         t0 = time.time()
         try:
             out = fn()
-            warning = None
+            warning, generated = None, None
             if isinstance(out, dict):
-                self._write(fid, out)
+                generated = self._write(fid, out)
                 warning = out.get("warning")
-            self._record(fid, True, out if isinstance(out, str) else "", time.time() - t0, warning)
+            self._record(fid, True, out if isinstance(out, str) else "", time.time() - t0, warning,
+                         generated)
             log.info("%s done in %.1fs%s", fid, time.time() - t0,
                      f" ({out})" if isinstance(out, str) else "")
             if warning:

@@ -38,6 +38,14 @@ launcher in `<prefix>/bin`; `deploy/systemd/stratoform-feeds.service` runs it.
 | `verify` | 20 min | Model verification for the app's "model trust": AWC METAR cache (aviationweather.gov, keyless) against the stratoform-models runs on disk (see below) |
 
 A failed job keeps its last good output and is retried within two minutes.
+Every `latest/<id>.geojson` carries a top-level `"generated"` (UTC) within its
+last 400 bytes, the time the job last built or confirmed it; the app reads it to
+show each layer's age. A failed job does not touch the file, so `generated`
+stops advancing while `status.json` shows `error`, `lastFailure` and the count of
+consecutive `failures` (and `generated` of the file on disk). `status.json` is
+kept across restarts. Boundary layers (`cwa`, `fire_zones`) are restamped on
+each daily run that confirms the cached file. SIGMET features carry `validTo`
+(Unix seconds).
 A job that succeeds with some of its sources missing (`fire_hotspots` with a
 FIRMS satellite down, `hms_fire` without yesterday's file) says so in a
 `"partial"` note on the collection and a `warning` in `status.json`. `hms_fire`
@@ -69,7 +77,7 @@ The directory is claimed with `.owner` = `feeds`, like the other daemons.
 ```
 feeds/
 ├── latest/<id>.geojson              vector layers (features carry _title, _body, _color, _label)
-├── status.json                      last attempt, success and error per job
+├── status.json                      last attempt, success, failure and output stamp per job
 ├── glm/YYYYMMDD_HH0000.json.gz       GLM lightning of one UTC hour, last 24 h
 ├── swpc/                            NOAA SWPC space weather (aurora, Kp, solar wind)
 └── cache/                           converted boundary files
