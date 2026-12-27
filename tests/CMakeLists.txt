@@ -32,6 +32,11 @@ target_include_directories(models_idx_period PRIVATE ${PROJECT_SOURCE_DIR}/model
 sci_add_test(models_latlon_wrap models/test_latlon_wrap.cpp)
 target_include_directories(models_latlon_wrap PRIVATE ${PROJECT_SOURCE_DIR}/models/include)
 
+# --------------------------------------------------------------- mrms ----
+# Header-only block sampling; needs no ecCodes.
+sci_add_test(mrms_grid_block mrms/test_grid_block.cpp)
+target_include_directories(mrms_grid_block PRIVATE ${PROJECT_SOURCE_DIR}/mrms/include)
+
 # ----------------------------------------------------------------- aws ----
 if(TARGET sci_aws)
     sci_add_test(aws_s3_helpers aws/test_s3_helpers.cpp LIBS sci_aws)

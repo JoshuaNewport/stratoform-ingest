@@ -7,6 +7,7 @@
 // metadata stay identical to the existing pipeline.
 
 #include "sci/mrms/MrmsProcessor.h"
+#include "sci/mrms/GridBlock.h"
 #include "sci/core/AtomicFile.h"
 #include "sci/core/DataRoot.h"
 #include "sci/core/Retention.h"
@@ -4317,6 +4318,30 @@ ModelFrame downsampleToGrid(const GribData& data, const GribData* reflectivityDa
     frame.data.assign(total, 1);
     validCount = 0;
 
+    // Each 0.02-degree output cell covers a block of 0.01-degree native
+    // cells: reflectivity takes the block maximum (GridBlock.h).
+    auto geomOf = [](const GribGrid& g) {
+        sci::mrms::BlockGeom b;
+        b.ni = g.ni; b.nj = g.nj; b.latFirst = g.latFirst; b.lonFirst = g.lonFirst;
+        b.di = g.di; b.dj = g.dj;
+        return b;
+    };
+    const sci::mrms::BlockGeom dataGeom = geomOf(data.grid);
+    const long dataCells = sci::mrms::cellsPerOutput(grid.stepDeg, data.grid.di);
+    // The precip-type gate reads the reflectivity through its own geometry,
+    // which need not match PrecipFlag's (another domain or spacing).
+    sci::mrms::BlockGeom reflGeom;
+    long reflCells = 1;
+    if (precip && !fullGrid && reflectivityData) {
+        reflGeom = geomOf(reflectivityData->grid);
+        reflCells = sci::mrms::cellsPerOutput(grid.stepDeg, reflectivityData->grid.di);
+        if (!sci::mrms::sameGeometry(dataGeom, reflGeom)) {
+            logInfo("Precip type and reflectivity grids differ (" + std::to_string(data.grid.ni) + "x" +
+                    std::to_string(data.grid.nj) + " vs " + std::to_string(reflectivityData->grid.ni) + "x" +
+                    std::to_string(reflectivityData->grid.nj) + "): gating by latitude/longitude");
+        }
+    }
+
     for (uint32_t row = 0; row < grid.nlat; ++row) {
         const double targetLat = grid.latMax - static_cast<double>(row) * grid.stepDeg;
         const long srcRow = static_cast<long>(
@@ -4341,17 +4366,13 @@ ModelFrame downsampleToGrid(const GribData& data, const GribData* reflectivityDa
                 // both the national reflectivity mask and the MRMS footprint;
                 // the single-site sampler applies the local reflectivity gate.
                 if (!fullGrid) {
-                    outputReflectivityVisible = false;
-                    if (reflectivityData &&
-                        static_cast<size_t>(srcRow) < static_cast<size_t>(reflectivityData->grid.nj) &&
-                        static_cast<size_t>(srcCol) < static_cast<size_t>(reflectivityData->grid.ni)) {
-                        const size_t reflIndex =
-                            static_cast<size_t>(srcRow) *
-                                static_cast<size_t>(reflectivityData->grid.ni) +
-                            static_cast<size_t>(srcCol);
-                        outputReflectivityVisible =
-                            reflectivityPixelValid(reflectivityData->values[reflIndex]);
-                    }
+                    // The reflectivity frame draws the block maximum here.
+                    double dbz = 0.0;
+                    outputReflectivityVisible =
+                        reflectivityData &&
+                        sci::mrms::blockMax(reflectivityData->values, reflGeom, targetLat, targetLon,
+                                            reflCells, reflectivityValid, dbz) &&
+                        reflectivityPixelValid(dbz);
                     if (!outputReflectivityVisible) continue;
                 }
 
@@ -4420,8 +4441,12 @@ ModelFrame downsampleToGrid(const GribData& data, const GribData* reflectivityDa
                     value = chosen;
                 }
             } else {
-                if (!reflectivityValid(data.values[srcIndex])) continue;
-                value = quantizeReflectivity(data.values[srcIndex]);
+                // Block maximum, not the one north-west pixel: small intense
+                // cores and hail spikes are 1-2 native cells wide.
+                double dbz = 0.0;
+                if (!sci::mrms::blockMax(data.values, dataGeom, targetLat, targetLon, dataCells,
+                                         reflectivityValid, dbz)) continue;
+                value = quantizeReflectivity(dbz);
             }
 
             if (value > 1) {
