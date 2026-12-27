@@ -15,7 +15,9 @@ option. Flashes east of 105 W come from GOES-East, west of it from GOES-West.
 
 Every run adds the GLM files that appeared since the last run to the hour
 they belong to; nothing is held in memory between runs. An hour is
-"complete" once it has every file the buckets list for it. Hours of the last
+"complete" once both satellites listed nearly a full hour (170 of 180 files
+each) and it has every listed file; after 3 hours it is final with what the
+buckets hold, and "short" names a satellite that fell short. Hours of the last
 SC_FEEDS_GLM_HOURS (default 24) that are missing or incomplete, e.g. after a
 restart, are downloaded a few at a time; older files are deleted. The data
 server reads these files (/api/feeds/glm.geojson?since=&until=) and the app
@@ -38,6 +40,11 @@ GLM_SATS = (("noaa-goes19", "G19"), ("noaa-goes18", "G18"))
 GLM_HOURS = int(os.environ.get("SC_FEEDS_GLM_HOURS", "24"))
 GLM_BACKFILL_PER_RUN = 3   # past hours downloaded per run
 GLM_SPLIT_LON = -105.0     # east of this from GOES-East, west from GOES-West
+# Each satellite writes a GLM file every 20 s: 180 an hour. An hour is final
+# only once each satellite has listed nearly all of them, or after
+# GLM_GIVE_UP_AFTER (a real outage), and then it says which one fell short.
+GLM_FILES_PER_SAT = 170
+GLM_GIVE_UP_AFTER = timedelta(hours=3)
 DIR = None                 # set by the daemon: <data root>/glm
 LATEST = None              # set by the daemon: <data root>/latest
 _NC_LOCK = threading.Lock()
@@ -162,12 +169,37 @@ def _update_hour(h, now, pool):
     # after it ends, once it has every listed file. A file that keeps failing
     # does not hold an old hour open forever.
     ended = now - (h + timedelta(hours=1))
-    have_n = len(set(doc["keys"]))
-    doc["complete"] = bool(listed) and ended >= timedelta(minutes=5) and (
-        have_n >= len(listed) or (ended > timedelta(hours=3) and have_n >= 0.95 * len(listed)))
+    doc["complete"], doc["sats"], short = _completion(listed, doc["keys"], ended)
+    if short and doc["complete"]:
+        doc["short"] = short
+        log.warning("glm %s:00Z final with few files from %s (%s)", f"{h:%Y-%m-%d %H}",
+                    ", ".join(short), doc["sats"])
+    else:
+        doc.pop("short", None)
     if added or doc["complete"] or not _path(h).exists():
         _write(h, doc)
     return added, flashes, doc["complete"]
+
+
+def _completion(listed, keys, ended):
+    """(complete, files per satellite, satellites short of GLM_FILES_PER_SAT).
+
+    GLM files arrive about a minute late, and one satellite's bucket can lag
+    or stop: an hour is final five minutes after it ends only when each
+    satellite listed nearly a full hour and every listed file is in. After
+    GLM_GIVE_UP_AFTER it is final with what the buckets hold (a file that
+    keeps failing or a satellite outage does not hold an old hour open)."""
+    have = set(keys)
+    sats = {sat: sum(1 for k in have if f"_{sat}_" in k) for _bucket, sat in GLM_SATS}
+    short = [sat for sat, n in sats.items() if n < GLM_FILES_PER_SAT]
+    have_n = len(have)
+    if not listed or ended < timedelta(minutes=5):
+        return False, sats, short
+    listed_sats = {sat: sum(1 for w in listed if f"_{sat}_" in w[1]) for _bucket, sat in GLM_SATS}
+    full = all(n >= GLM_FILES_PER_SAT for n in listed_sats.values())
+    complete = (full and have_n >= len(listed)) or (
+        ended > GLM_GIVE_UP_AFTER and have_n >= 0.95 * len(listed))
+    return complete, sats, short
 
 
 def build_glm():
