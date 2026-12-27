@@ -12,14 +12,31 @@ namespace fs = std::filesystem;
 
 namespace sci::core {
 
-int max_frame_age_hours() {
+namespace {
+
+bool env_max_frame_age_hours(int* out) {
     const char* env = std::getenv("SC_MAX_FRAME_AGE_HOURS");
     if (env && *env) {
         char* end = nullptr;
         const long v = std::strtol(env, &end, 10);
-        if (end && *end == '\0' && v >= 0 && v <= 24 * 365) return static_cast<int>(v);
+        if (end && *end == '\0' && v >= 0 && v <= 24 * 365) {
+            if (out) *out = static_cast<int>(v);
+            return true;
+        }
     }
-    return kDefaultMaxFrameAgeHours;
+    return false;
+}
+
+} // namespace
+
+int max_frame_age_hours() {
+    int hours = kDefaultMaxFrameAgeHours;
+    env_max_frame_age_hours(&hours);
+    return hours;
+}
+
+bool max_frame_age_hours_from_env() {
+    return env_max_frame_age_hours(nullptr);
 }
 
 std::string age_cutoff_stamp(int hours) {

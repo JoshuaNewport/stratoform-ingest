@@ -17,6 +17,7 @@
 #include "sci/l3/RdaWriter.h"
 #include "sci/core/DataRoot.h"
 #include "sci/core/Env.h"
+#include "sci/core/Retention.h"
 
 namespace sci::l3 {
 
@@ -40,6 +41,7 @@ int main(int argc, char* argv[]) {
     int port = 13481;
     std::string admin_bind = "127.0.0.1";
     uint8_t storage_bits = 8;
+    bool cmd_bits_given = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -59,6 +61,7 @@ int main(int argc, char* argv[]) {
             admin_bind = argv[++i];
         } else if (arg == "--bits" && i + 1 < argc) {
             storage_bits = static_cast<uint8_t>(std::stoi(argv[++i]));
+            cmd_bits_given = true;
         } else if (arg == "--model-dir" && i + 1 < argc) {
             ++i;  // The dual-pol classifier was removed; flag kept for old scripts.
             std::cerr << "--model-dir is ignored: the classifier was removed" << std::endl;
@@ -115,18 +118,30 @@ int main(int argc, char* argv[]) {
         
         std::cout.flush();
 
+        // Command line and environment win over level3_config.json: each value
+        // set here is named in overridden_keys so the file neither replaces it
+        // nor stores it.
         FrameFetcherConfig fetcher_config;
-        if (cmd_threads > 0) fetcher_config.thread_pool_size = cmd_threads;
+        auto& overridden = fetcher_config.overridden_keys;
+        if (cmd_threads > 0) {
+            fetcher_config.thread_pool_size = cmd_threads;
+            overridden.insert("thread_pool_size");
+        }
         fetcher_config.storage_bits = storage_bits;
+        if (cmd_bits_given) overridden.insert("storage_bits");
+        if (sci::core::max_frame_age_hours_from_env()) overridden.insert("max_frame_age_hours");
         fetcher_config.mrms_data_dir = mrms_data_path;
 
         const char* env_queue = sci::core::getenv_compat("SC_L3_SQS_QUEUE_URL", "NEXRAD_SQS_QUEUE_URL");
         if (env_queue && std::strlen(env_queue) > 0) {
             fetcher_config.use_sqs = true;
             fetcher_config.sqs_queue_url = env_queue;
+            overridden.insert("use_sqs");
+            overridden.insert("sqs_queue_url");
             const char* env_region = sci::core::getenv_compat("SC_L3_AWS_REGION", "NEXRAD_AWS_REGION");
             if (env_region && std::strlen(env_region) > 0) {
                 fetcher_config.aws_region = env_region;
+                overridden.insert("aws_region");
             }
         }
 
@@ -142,18 +157,25 @@ int main(int argc, char* argv[]) {
                 end = stations_str.find(',', start);
             }
             fetcher_config.monitored_stations.insert(stations_str.substr(start));
-        }
-
-        std::cout << (fetcher_config.use_sqs ? "📨 Polling mode: SQS (push notifications)"
-                                             : "🔍 Polling mode: S3 discovery (ListObjectsV2)") << std::endl;
-        if (fetcher_config.use_sqs) {
-            std::cout << "   Queue: " << fetcher_config.sqs_queue_url << std::endl;
+            overridden.insert("monitored_stations");
         }
 
         std::cout << "📊 Creating BackgroundFrameFetcher (initializing S3 client)..." << std::endl;
         std::cout.flush();
         auto frame_fetcher = std::make_shared<BackgroundFrameFetcher>(storage_manager, fetcher_config);
         std::cout << "✅ BackgroundFrameFetcher created with S3 client ready" << std::endl;
+
+        // After level3_config.json was applied, so this is the mode in effect.
+        const FrameFetcherConfig effective = frame_fetcher->get_config();
+        std::cout << (effective.use_sqs ? "📨 Polling mode: SQS (push notifications)"
+                                        : "🔍 Polling mode: S3 discovery (ListObjectsV2)") << std::endl;
+        if (effective.use_sqs) {
+            std::cout << "   Queue: " << effective.sqs_queue_url << std::endl;
+        }
+        std::cout << "📡 Stations: " << effective.monitored_stations.size()
+                  << (effective.overridden_keys.count("monitored_stations")
+                          ? " (from SC_L3_MONITORED_STATIONS)" : " (from level3_config.json)")
+                  << std::endl;
         std::cout.flush();
 
         std::shared_ptr<AdminServer> admin_server;

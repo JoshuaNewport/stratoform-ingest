@@ -28,6 +28,10 @@ inline constexpr int kDefaultMaxFrameAgeHours = 24;
 /// kDefaultMaxFrameAgeHours. 0 turns the age limit off (count limit only).
 int max_frame_age_hours();
 
+/// True when SC_MAX_FRAME_AGE_HOURS is set to a valid value, i.e. when
+/// max_frame_age_hours() comes from the environment, not the default.
+bool max_frame_age_hours_from_env();
+
 /// "YYYYMMDD_HHMMSS" (UTC) for now minus `hours`; empty when hours <= 0.
 /// Frame timestamps sort as strings, so ts < cutoff means "too old".
 std::string age_cutoff_stamp(int hours);

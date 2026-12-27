@@ -105,7 +105,19 @@ look in the MRMS directory.
 ```
 
 `level3_config.json` is read from and written to the working directory
-(see `deploy/level3_config.example.json`).
+(see `deploy/level3_config.example.json`). It is created with the current
+settings when missing.
+
+- Command-line flags and environment variables win over the file:
+  `--threads`, `--bits`, `SC_L3_MONITORED_STATIONS`, `SC_L3_SQS_QUEUE_URL`,
+  `SC_L3_AWS_REGION` and `SC_MAX_FRAME_AGE_HOURS`. Each file value they
+  replace is logged at startup ("... ignored: set from the command line or
+  environment"), and they are never written to the file. Changing one of
+  them through the admin API makes the new value live and saves it.
+- A file that is not valid JSON, or has a value of the wrong type (such as
+  `"scan_interval_seconds": "10"`), stops the daemon with an error naming the
+  problem; the file is left unchanged.
+- The file is saved atomically (temporary file, then rename).
 
 ## stratoform-mrms
 
