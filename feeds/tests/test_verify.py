@@ -137,6 +137,31 @@ class SiteScoring(unittest.TestCase):
                                  q, 6, obs, self.start, self.end)
         self.assertEqual((row[8], row[9]), (1, 0))
 
+    def test_coarse_steps_not_biased(self):
+        # A 6-hourly model that is exact at its own steps: the true peak falls
+        # between steps, so comparing with every hourly METAR would call it a
+        # cold high. Both sides are taken at the model's steps.
+        temp = lambda t: 40.0 + 10.0 * math.sin((t - self.start) / 86400 * 2 * math.pi - math.pi / 6)  # peak 3 h after a step
+        valid6 = [DAY.timestamp() + h * 3600 for h in range(6, 37, 6)]
+        obs = [[t, temp(t), 10.0, 0, None] for t in range(int(self.start), int(self.end), 3600)]
+        T = np.array([temp(t) for t in valid6], dtype=np.float32)
+        W = np.full_like(T, 10.0)
+        row = verify.verify_site(valid6, T, W, np.zeros_like(T), 6, obs, self.start, self.end)
+        self.assertAlmostEqual(row[0], row[2], delta=0.1)
+        self.assertAlmostEqual(row[1], row[3], delta=0.1)
+        self.assertLess(row[2], max(o[1] for o in obs) - 0.5)   # the real peak was between steps
+
+    def test_too_few_paired_steps_no_high_low(self):
+        obs = hourly(self.start, 24, lambda h: 30.0)
+        T = self.series(lambda t: 31.0)
+        steps = [k for k, t in enumerate(self.valid) if self.start <= t < self.end]
+        for k in steps[:12]:
+            T[k] = np.nan   # half the day's forecast steps missing
+        row = verify.verify_site(self.valid, T, self.series(lambda t: 10.0),
+                                 self.series(lambda t: 0.0), 1, obs, self.start, self.end)
+        self.assertIsNone(row[0])
+        self.assertEqual(row[5], 12)
+
 
 class Aggregation(unittest.TestCase):
     def test_score_sums_days(self):
@@ -173,6 +198,12 @@ class Aggregation(unittest.TestCase):
                 for h in range(1, 37):
                     write_rda(models / "HRRR" / prod / run / f"f{h:02d}.RDA", np.full_like(grid, val),
                               lat_max=38.5, lon_min=-101.0, step=1.0, qmin=q[0], qmax=q[1])
+            # t2m has reached f36 but wind10 has not yet: not captured.
+            f36 = models / "HRRR" / "wind10" / run / "f36.RDA"
+            held = f36.read_bytes()
+            f36.unlink()
+            self.assertIsNone(verify.capture("HRRR", run, {"KDDC": [37.76, -99.97]}, base, models))
+            f36.write_bytes(held)
             self.assertIsNotNone(verify.capture("HRRR", run, {"KDDC": [37.76, -99.97]}, base, models))
             start, _ = verify.local_window(DAY, -99.97)
             obs = {"KDDC": [[start + h * 3600 + 120, 33.0, 11.5, 0, None] for h in range(24)]}

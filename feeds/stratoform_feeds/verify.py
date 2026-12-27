@@ -16,6 +16,8 @@ Each site's day is its local standard-time calendar day, the offset taken
 from its longitude (round(lon / 15) hours). ROW holds:
 
     [fcst high, fcst low, obs high, obs low,       deg F (null when the day had too few obs)
+       (both sides taken at the model's own output steps, each paired with the
+        nearest METAR, so 3- and 6-hourly models are not penalised for their step)
      sum |T error|, n T pairs, sum |wind error|, n wind pairs,   deg F, mph
      fcst wet (0/1/null), obs wet (0/1/null)]
 
@@ -249,6 +251,13 @@ def capture(model, run, stations, base, models_dir):
     have = run_hours(mdir, spec["t"], run)
     if not have or have[-1] < LAST_HOUR:
         return None
+    # The models daemon writes an hour's products one after another, and a
+    # capture is final: wait until wind and precipitation reach the last
+    # hour too, not just temperature.
+    for prod in (spec["w"], spec["q"]):
+        h = run_hours(mdir, prod, run)
+        if not h or h[-1] < LAST_HOUR:
+            return None
     ids = sorted(stations)
     lats = np.array([stations[s][0] for s in ids], dtype=np.float64)
     lons = np.array([stations[s][1] for s in ids], dtype=np.float64)
@@ -300,12 +309,9 @@ def verify_site(valid, T, W, Q, qhours, obs, start, end):
     temps = [o for o in obs if fin(o[1])]
     hours = {int(o[0] // 3600) for o in temps}
     full_day = len(hours) >= MIN_OBS_HOURS
-    ft = [float(T[k]) for k in steps if fin(float(T[k]))]
     row = [None] * ROW_LEN
-    if full_day and ft:
-        row[0], row[1] = round(max(ft), 1), round(min(ft), 1)
-        row[2], row[3] = max(o[1] for o in temps), min(o[1] for o in temps)
     t_abs = t_n = w_abs = w_n = 0
+    pairs_t = []   # (forecast, observed) temperature at each step with both
     for k in steps:
         best = None
         for o in obs:
@@ -316,8 +322,18 @@ def verify_site(valid, T, W, Q, qhours, obs, start, end):
             continue
         if fin(best[1]) and fin(float(T[k])):
             t_abs += abs(float(T[k]) - best[1]); t_n += 1
+            pairs_t.append((float(T[k]), best[1]))
         if fin(best[2]) and fin(float(W[k])):
             w_abs += abs(float(W[k]) - best[2]); w_n += 1
+    # High and low on both sides at the model's own output times (hourly for
+    # HRRR/RRFS, 3-hourly GFS, 6-hourly GEFS): a coarse model's few steps miss
+    # the extremes, and comparing them with every hourly METAR would score
+    # the step length rather than the forecast. Needs most steps paired.
+    if full_day and len(pairs_t) >= max(2, 0.75 * len(steps)):
+        row[0] = round(max(f for f, _ in pairs_t), 1)
+        row[1] = round(min(f for f, _ in pairs_t), 1)
+        row[2] = max(o for _, o in pairs_t)
+        row[3] = min(o for _, o in pairs_t)
     row[4], row[5], row[6], row[7] = round(t_abs, 1), t_n, round(w_abs, 1), w_n
     if full_day:
         # Precipitation steps that end inside the day (a 6 h step ending in
