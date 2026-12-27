@@ -379,18 +379,14 @@ bool FrameStorageManager::save_frame_bitmask(const std::string& station, int16_t
     bool existed = fs::exists(file_path);
     size_t old_size = existed ? fs::file_size(file_path) : 0;
 
-    std::ofstream file(file_path, std::ios::binary);
-    if (!file.is_open()) {
-        log_error("Failed to open file for writing: " + file_path);
+    // Temporary file + rename: the server never hands out a half-written
+    // frame, even when an existing frame is rewritten (every restart re-fetches
+    // the newest key of each product).
+    std::string write_error;
+    if (!sci::core::atomic_write_file(file_path, compressed.data(), compressed.size(), &write_error)) {
+        log_error("Failed to write frame: " + write_error);
         return false;
     }
-    file.write(reinterpret_cast<const char*>(compressed.data()), compressed.size());
-    if (!file.good()) {
-        log_error("Failed to write to file: " + file_path);
-        file.close();
-        return false;
-    }
-    file.close();
 
     {
         std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -507,8 +503,11 @@ bool FrameStorageManager::save_feature_frame(const FeatureFrame& frame, sqlite3*
              std::to_string(frame.features.size()) + " text_lines=" +
              std::to_string(frame.text_lines.size()));
 
-    if (!RdaWriter::WriteFeature(file_path, frame)) {
-        log_error("Failed to write feature frame: " + file_path);
+    std::string publish_error;
+    if (!sci::core::atomic_publish(file_path, [&frame](const fs::path& temp_path) {
+            return RdaWriter::WriteFeature(temp_path.string(), frame);
+        }, &publish_error)) {
+        log_error("Failed to write feature frame: " + publish_error);
         return false;
     }
 
@@ -596,10 +595,11 @@ bool FrameStorageManager::save_volumetric_bitmask(const std::string& station, in
     bool existed = fs::exists(file_path);
     size_t old_size = existed ? fs::file_size(file_path) : 0;
 
-    std::ofstream file(file_path, std::ios::binary);
-    if (!file.is_open()) return false;
-    file.write(reinterpret_cast<const char*>(compressed.data()), compressed.size());
-    file.close();
+    std::string write_error;
+    if (!sci::core::atomic_write_file(file_path, compressed.data(), compressed.size(), &write_error)) {
+        log_error("Failed to write volumetric frame: " + write_error);
+        return false;
+    }
 
     {
         std::lock_guard<std::mutex> lock(stats_mutex_);

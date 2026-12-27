@@ -157,9 +157,11 @@ bool RdaWriter::Write(const std::string& filename, const RadarFrame& frame) {
     }
 
     int written = gzwrite(file, full_buffer.data(), static_cast<unsigned int>(full_buffer.size()));
-    gzclose(file);
+    // zlib buffers: a full disk or I/O error may only show up when the last
+    // block is flushed in gzclose().
+    const bool closed = gzclose(file) == Z_OK;
 
-    return written == static_cast<int>(full_buffer.size());
+    return closed && written == static_cast<int>(full_buffer.size());
 }
 
 bool RdaWriter::WriteFeature(const std::string& filename, const FeatureFrame& frame) {
@@ -214,8 +216,8 @@ bool RdaWriter::WriteFeature(const std::string& filename, const FeatureFrame& fr
     if (!file) return false;
     const int written = gzwrite(file, full_buffer.data(),
                                 static_cast<unsigned int>(full_buffer.size()));
-    gzclose(file);
-    return written == static_cast<int>(full_buffer.size());
+    const bool closed = gzclose(file) == Z_OK;  // flush errors surface here
+    return closed && written == static_cast<int>(full_buffer.size());
 }
 
 std::string RdaWriter::CreateMetadataJson(const RadarFrame& frame, uint32_t valid_count) {
@@ -316,9 +318,11 @@ bool RdaWriter::Write(const std::string& filename, const ModelFrame& frame) {
     }
 
     int written = gzwrite(file, full_buffer.data(), static_cast<unsigned int>(full_buffer.size()));
-    gzclose(file);
+    // zlib buffers: a full disk or I/O error may only show up when the last
+    // block is flushed in gzclose().
+    const bool closed = gzclose(file) == Z_OK;
 
-    return written == static_cast<int>(full_buffer.size());
+    return closed && written == static_cast<int>(full_buffer.size());
 }
 
 std::string RdaWriter::CreateMetadataJson(const ModelFrame& frame, uint32_t valid_count) {

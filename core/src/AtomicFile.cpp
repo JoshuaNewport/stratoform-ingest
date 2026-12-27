@@ -1,15 +1,22 @@
 #include "sci/core/AtomicFile.h"
 
+#include <atomic>
 #include <fstream>
+#include <string>
 #include <system_error>
+
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
 namespace sci::core {
 
 fs::path atomic_temp_path(const fs::path& final_path) {
+    // Unique per call (process id + counter): two threads publishing the same
+    // file must not write into one shared temporary.
+    static std::atomic<unsigned long> counter{0};
     fs::path temp = final_path;
-    temp += ".tmp";
+    temp += "." + std::to_string(::getpid()) + "-" + std::to_string(counter.fetch_add(1)) + ".tmp";
     return temp;
 }
 
