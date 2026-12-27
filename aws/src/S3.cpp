@@ -66,6 +66,30 @@ ListResult list_objects(Aws::S3::S3Client& client, const std::string& bucket,
     return result;
 }
 
+bool check_body_size(std::uint64_t got, std::int64_t content_length,
+                     const std::optional<std::pair<std::uint64_t, std::uint64_t>>& range,
+                     std::string* error) {
+    if (range) {
+        const std::uint64_t expected = range->second - range->first + 1;
+        if (got != expected) {
+            if (error) {
+                *error = "short byte range: " + std::to_string(got) + "/" +
+                         std::to_string(expected) + " bytes";
+            }
+            return false;
+        }
+        return true;
+    }
+    if (content_length > 0 && got != static_cast<std::uint64_t>(content_length)) {
+        if (error) {
+            *error = "body length " + std::to_string(got) + " does not match Content-Length " +
+                     std::to_string(content_length);
+        }
+        return false;
+    }
+    return true;
+}
+
 namespace {
 
 template <typename Buffer>
@@ -105,17 +129,13 @@ bool get_object_into(Aws::S3::S3Client& client, const std::string& bucket,
         if (!body) break;
     }
 
-    if (options.range) {
-        const std::uint64_t expected = options.range->second - options.range->first + 1;
-        if (out.size() != expected) {
-            if (error) {
-                *error = "short byte range: " + std::to_string(out.size()) + "/" +
-                         std::to_string(expected) + " bytes";
-            }
-            return false;
-        }
+    // The loop above ends on EOF and on a read error alike; a connection cut
+    // mid-body must not pass for a complete object.
+    if (body.bad()) {
+        if (error) *error = "read error after " + std::to_string(out.size()) + " bytes";
+        return false;
     }
-    return true;
+    return check_body_size(out.size(), content_length, options.range, error);
 }
 
 } // namespace

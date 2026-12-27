@@ -63,14 +63,22 @@ struct GetOptions {
 };
 
 /// GetObject into `out` (replaced). Returns false on a request failure, an
-/// abandoned download or a short byte range; `error` then says why. A
-/// successful request for an empty object returns true with `out` empty.
+/// abandoned download, a read error, or a body shorter or longer than the
+/// byte range / Content-Length; `error` then says why. A successful request
+/// for an empty object returns true with `out` empty.
 bool get_object(Aws::S3::S3Client& client, const std::string& bucket,
                 const std::string& key, std::vector<std::uint8_t>& out,
                 std::string* error = nullptr, const GetOptions& options = {});
 bool get_object(Aws::S3::S3Client& client, const std::string& bucket,
                 const std::string& key, std::string& out,
                 std::string* error = nullptr, const GetOptions& options = {});
+
+/// Size check get_object() applies to a finished download: `got` bytes must
+/// equal the requested byte range, or else `content_length` when that is
+/// known (> 0; the SDK reports 0 when the header is missing).
+bool check_body_size(std::uint64_t got, std::int64_t content_length,
+                     const std::optional<std::pair<std::uint64_t, std::uint64_t>>& range,
+                     std::string* error = nullptr);
 
 /// "unidata-nexrad-level2" + "a/b" -> "s3://unidata-nexrad-level2/a/b", for logs.
 std::string s3_uri(const std::string& bucket, const std::string& key);

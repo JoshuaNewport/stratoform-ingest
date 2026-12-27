@@ -17,6 +17,7 @@
 #include "sci/core/Retention.h"
 #include "sci/core/ThreadPool.h"
 #include "sci/l3/BufferPool.h"
+#include "sci/l3/FetchRetryQueue.h"
 #include <aws/s3/S3Client.h>
 #include <aws/sqs/SQSClient.h>
 #include <condition_variable>
@@ -177,6 +178,10 @@ private:
     std::atomic<uint64_t> sqs_polls_{0};
     std::atomic<uint64_t> sqs_messages_received_{0};
     std::atomic<uint64_t> sqs_messages_deleted_{0};
+    // Polling mode: keys whose download failed, re-fetched with backoff.
+    FetchRetryQueue<DiscoveryItem> fetch_retries_;
+    std::atomic<uint64_t> fetch_retries_total_{0};
+    std::atomic<uint64_t> fetch_retries_exhausted_{0};
     int cleanup_counter_{0};
     static constexpr int CLEANUP_INTERVAL = 10;
     std::map<std::string, std::string> last_processed_key_; // station_product -> newest key (stats only)
@@ -211,6 +216,10 @@ private:
                          std::chrono::system_clock::time_point poll_time);
     
     bool fetch_and_process(const DiscoveryItem& item);
+    // Polling-mode fetch: on a transient download failure the key is queued
+    // in fetch_retries_ instead of being lost (attempt 1 = first fetch).
+    void fetch_polled(const DiscoveryItem& item, int attempt);
+    void enqueue_due_fetch_retries();
     std::string ExtractTimestampFromKey(const std::string& key);
     
     std::string get_prefix(const std::string& station, const std::string& product, std::chrono::system_clock::time_point date);

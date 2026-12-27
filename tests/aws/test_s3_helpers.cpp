@@ -31,6 +31,21 @@ int main() {
     assert(!sci::aws::SdkGuard::active());
 
     assert(sci::aws::s3_uri("bucket", "a/b.gz") == "s3://bucket/a/b.gz");
+
+    // Download size checks: a truncated body must not pass for the object.
+    using sci::aws::check_body_size;
+    std::string err;
+    assert(check_body_size(1000, 1000, std::nullopt, &err));
+    assert(!check_body_size(600, 1000, std::nullopt, &err));
+    assert(err.find("Content-Length") != std::string::npos);
+    assert(!check_body_size(1200, 1000, std::nullopt, &err));
+    assert(check_body_size(0, 0, std::nullopt, &err));      // empty object
+    assert(check_body_size(500, 0, std::nullopt, &err));    // header missing: unknown
+    assert(check_body_size(500, -1, std::nullopt, &err));
+    const auto range = std::make_optional(std::make_pair<std::uint64_t, std::uint64_t>(100, 199));
+    assert(check_body_size(100, 5000, range, &err));        // range wins over Content-Length
+    assert(!check_body_size(99, 99, range, &err));
+    assert(err.find("short byte range") != std::string::npos);
     std::cout << "sci::aws helpers OK" << std::endl;
     return 0;
 }
