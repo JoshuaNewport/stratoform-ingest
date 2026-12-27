@@ -39,38 +39,43 @@ public:
             return true;
         }
 
-        // Segmented message
-        auto& info = m_pending_messages[seq_num];
-        
+        // Reject bad counts before touching the pending map, so a malformed
+        // header never leaves an empty entry behind.
         // Safety: limit number of segments to prevent excessive memory allocation
         if (num_segments > 2000) {
             return false;
         }
+        if (segment_num < 1 || segment_num > num_segments) {
+            return false;
+        }
 
-        // If this is the first segment we see for this sequence number, initialize
-        if (info.segments.empty()) {
-            info.segments.resize(num_segments);
+        // Segmented message. Sequence numbers wrap (uint16), so an entry can
+        // belong to an unrelated earlier message: if the segment count or
+        // type disagrees, start over instead of indexing the old vector
+        // (a larger num_segments used to write past its end).
+        auto& info = m_pending_messages[seq_num];
+        if (info.segments.size() != num_segments || info.type != header.type) {
+            info.segments.assign(num_segments, std::vector<uint8_t>());
+            info.received.assign(num_segments, 0);
             info.type = header.type;
             info.segments_received = 0;
             info.total_data_size = 0;
         }
 
-        // Validate segment number
-        if (segment_num < 1 || segment_num > num_segments) {
-            return false;
-        }
-
-        // If we haven't received this segment yet, store it
-        if (info.segments[segment_num - 1].empty()) {
-            info.segments[segment_num - 1].assign(segment_data, segment_data + segment_size);
+        // Store each segment once (an empty segment counts as received too).
+        const size_t index = static_cast<size_t>(segment_num - 1);
+        if (!info.received[index]) {
+            info.segments[index].assign(segment_data, segment_data + segment_size);
+            info.received[index] = 1;
             info.segments_received++;
             info.total_data_size += segment_size;
         }
 
         // Check if all segments are received
-        if (info.segments_received == num_segments) {
+        if (info.segments_received == info.segments.size()) {
             out_msg.sequence_num = seq_num;
             out_msg.type = info.type;
+            out_msg.data.clear();
             out_msg.data.reserve(info.total_data_size);
             
             for (const auto& seg : info.segments) {
@@ -90,10 +95,11 @@ public:
 
 private:
     struct MessageInfo {
-        uint8_t type;
+        uint8_t type = 0;
         std::vector<std::vector<uint8_t>> segments;
-        uint16_t segments_received;
-        size_t total_data_size;
+        std::vector<uint8_t> received;  // per segment: stored yet
+        size_t segments_received = 0;
+        size_t total_data_size = 0;
     };
     
     // Map of sequence number to message info

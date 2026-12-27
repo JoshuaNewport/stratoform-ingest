@@ -21,7 +21,6 @@ FrameWriteResult write_rda_frames(FrameStorageManager& storage, const RadarFrame
     std::sort(sorted_tilts.begin(), sorted_tilts.end());
 
     const uint16_t vol_num_rays = 720;
-    const float vol_res_factor = 2.0f;
     const uint16_t vol_num_gates = frame.ngates;
     const uint16_t vol_num_tilts = static_cast<uint16_t>(sorted_tilts.size());
     
@@ -107,16 +106,17 @@ FrameWriteResult write_rda_frames(FrameStorageManager& storage, const RadarFrame
             if (ray_idx_2d < 0) ray_idx_2d += num_rays;
             grid_2d[static_cast<size_t>(ray_idx_2d) * vol_num_gates + gate_idx] = val;
 
-            int ray_idx_3d = static_cast<int>(std::floor(azimuth * vol_res_factor + 0.01f)) % vol_num_rays;
-            if (ray_idx_3d < 0) ray_idx_3d += vol_num_rays;
+            // Volume rays are 0.5 degree. Index at the sweep's own resolution
+            // first (as the tilt grid above does): radial azimuths are beam
+            // centres, so a 1-degree radial at about k + 0.5 covers [k, k+1)
+            // and fills volume rays 2k and 2k+1. Indexing the 1-degree
+            // azimuth at 0.5-degree resolution gave 2k+1 and 2k+2 (half a
+            // degree off, and flipping when the centre jittered below k+0.5).
+            const int vol_per_ray = vol_num_rays / num_rays;
             const size_t tilt_base = static_cast<size_t>(tilt_idx) * vol_num_rays * vol_num_gates;
-            vol_grid[tilt_base + static_cast<size_t>(ray_idx_3d) * vol_num_gates + gate_idx] = val;
-            if (resolution_factor < 1.5f) {
-                // 1-degree sweep in the 0.5-degree volume: fill the
-                // neighbouring half-degree ray if nothing owns it.
-                const int adjacent_ray = (ray_idx_3d + 1) % vol_num_rays;
-                uint16_t& adj = vol_grid[tilt_base + static_cast<size_t>(adjacent_ray) * vol_num_gates + gate_idx];
-                if (adj == 0) adj = val;
+            for (int k = 0; k < vol_per_ray; ++k) {
+                const size_t ray_idx_3d = static_cast<size_t>(ray_idx_2d) * vol_per_ray + k;
+                vol_grid[tilt_base + ray_idx_3d * vol_num_gates + gate_idx] = val;
             }
         }
 
