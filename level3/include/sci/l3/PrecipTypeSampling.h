@@ -72,6 +72,46 @@ inline double gateCenterRangeKm(uint32_t gate, double firstGateKm, double gateSp
     return firstGateKm + (static_cast<double>(gate) + 0.5) * gateSpacingKm;
 }
 
+// Precipitation class at a fractional grid position (col, row), where integer
+// positions are cell centres. Each of the four surrounding cells gives its
+// class a bilinear weight and the heaviest class wins, so a class border
+// follows a smooth line between cell centres instead of the cell edges, and
+// every cell keeps its own class at its centre. Cells without a class (outside
+// 2..5) do not vote. Equal weights go to the class of the nearest cell.
+// Returns 1 when none of the four cells has a class. `at(col, row)` returns
+// the class of an in-grid cell.
+template <typename ClassAt>
+uint16_t bilinearClass(double col, double row, long ncol, long nrow, ClassAt at) {
+    const long c0 = static_cast<long>(std::floor(col));
+    const long r0 = static_cast<long>(std::floor(row));
+    const double fx = col - static_cast<double>(c0);
+    const double fy = row - static_cast<double>(r0);
+    double weight[6] = {0, 0, 0, 0, 0, 0};
+    uint16_t nearest = 1;
+    double nearestWeight = -1.0;
+    for (int dr = 0; dr <= 1; ++dr) {
+        for (int dc = 0; dc <= 1; ++dc) {
+            const long c = c0 + dc;
+            const long r = r0 + dr;
+            if (c < 0 || r < 0 || c >= ncol || r >= nrow) continue;
+            const uint16_t type = at(c, r);
+            if (type < 2 || type > 5) continue;
+            const double w = (dc ? fx : 1.0 - fx) * (dr ? fy : 1.0 - fy);
+            weight[type] += w;
+            if (w > nearestWeight) {
+                nearestWeight = w;
+                nearest = type;
+            }
+        }
+    }
+    if (nearest == 1) return 1;
+    uint16_t best = nearest;
+    for (uint16_t type = 2; type <= 5; ++type) {
+        if (weight[type] > weight[best]) best = type;
+    }
+    return best;
+}
+
 // The AWIPS product id from a bucket key such as TLX_N0B_2026_12_26_20_04_35.
 inline std::string awipsIdFromKey(const std::string& key) {
     const size_t first = key.find('_');

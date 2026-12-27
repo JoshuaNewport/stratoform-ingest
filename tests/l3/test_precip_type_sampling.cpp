@@ -76,6 +76,50 @@ int main() {
     assert(sci::l3::awipsIdFromKey("OKC_TZ0_2026_12_26_20_01_10") == "TZ0");
     assert(sci::l3::awipsIdFromKey("garbage").empty());
 
+    // Per-gate class from the four surrounding cells (#109).
+    {
+        // 4x4 grid: snow (3) in the upper-left 2x2, rain (2) elsewhere, one
+        // untyped (1) cell at the far corner.
+        const long n = 4;
+        uint16_t grid[4][4] = {{3, 3, 2, 2}, {3, 3, 2, 2}, {2, 2, 2, 2}, {2, 2, 2, 1}};
+        auto at = [&](long col, long row) { return grid[row][col]; };
+        using sci::l3::bilinearClass;
+        // Every cell keeps its own class at its centre.
+        for (long r = 0; r < n; ++r) {
+            for (long c = 0; c < n; ++c) {
+                if (grid[r][c] != 1) {
+                    assert(bilinearClass(double(c), double(r), n, n, at) == grid[r][c]);
+                }
+            }
+        }
+        // Along the straight north-south edge the border sits half way
+        // between the cell centres.
+        assert(bilinearClass(1.45, 0.5, n, n, at) == 3);
+        assert(bilinearClass(1.55, 0.5, n, n, at) == 2);
+        // The block's convex corner is cut, not square: on the diagonal snow
+        // holds to about 0.29 past the corner cell's centre, while a square
+        // nearest-cell corner would reach 0.5.
+        assert(bilinearClass(1.2, 1.2, n, n, at) == 3);
+        assert(bilinearClass(1.35, 1.35, n, n, at) == 2);
+        assert(bilinearClass(1.5, 1.5, n, n, at) == 2);
+        assert(bilinearClass(1.35, 1.0, n, n, at) == 3);
+        // An untyped cell does not vote: the typed neighbours decide.
+        assert(bilinearClass(2.9, 2.9, n, n, at) == 2);
+        // No typed cell among the four, or outside the grid: 1.
+        uint16_t empty[2][2] = {{1, 1}, {1, 1}};
+        auto atEmpty = [&](long col, long row) { return empty[row][col]; };
+        assert(bilinearClass(0.5, 0.5, 2, 2, atEmpty) == 1);
+        assert(bilinearClass(-3.0, -3.0, n, n, at) == 1);
+        // Edge of the grid: only in-grid cells vote.
+        assert(bilinearClass(3.5, 0.0, n, n, at) == 2);
+        // A lone freezing-rain cell survives at and near its centre.
+        uint16_t lone[3][3] = {{2, 2, 2}, {2, 5, 2}, {2, 2, 2}};
+        auto atLone = [&](long col, long row) { return lone[row][col]; };
+        assert(bilinearClass(1.0, 1.0, 3, 3, atLone) == 5);
+        assert(bilinearClass(1.2, 1.2, 3, 3, atLone) == 5);
+        assert(bilinearClass(1.6, 1.6, 3, 3, atLone) == 2);
+    }
+
     std::cout << "test_precip_type_sampling: OK" << std::endl;
     return 0;
 }

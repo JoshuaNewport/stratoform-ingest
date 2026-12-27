@@ -8,6 +8,7 @@
 
 #include "sci/mrms/MrmsProcessor.h"
 #include "sci/mrms/GridBlock.h"
+#include "sci/mrms/ProfileFill.h"
 #include "sci/core/AtomicFile.h"
 #include "sci/core/DataRoot.h"
 #include "sci/core/Retention.h"
@@ -1676,10 +1677,12 @@ int profileAboveGroundMarginM() { return kDefaultProfileAboveGroundMarginM; }
 // HRRR fields are scattered from the native 3 km grid onto the 0.01-degree
 // MRMS grid one native point per cell, so only about one cell in thirteen
 // gets a value. Every per-cell profile check then fails on missing data
-// rather than on the real column. Give each empty cell the 2 m temperature,
-// dewpoint, pressure-level temperatures and terrain of the nearest cell that
-// has HRRR data, all from that one cell, within kDefaultHrrrProfileFillCells
-// (Chebyshev distance). Cells that already have a value keep it.
+// rather than on the real column. Each empty cell within
+// kDefaultHrrrProfileFillCells of real points (on each axis) takes the
+// distance-weighted mean of those points, field by field (fillGapsSmooth in
+// ProfileFill.h). The earlier nearest-point fill turned every field into a
+// mosaic of ~3 km squares, and the precipitation type drawn from it showed
+// them. Cells that already have a value keep it.
 constexpr int kDefaultHrrrProfileFillCells = 4;
 
 int hrrrProfileFillCells() { return kDefaultHrrrProfileFillCells; }
@@ -1692,79 +1695,20 @@ void fillHrrrProfileGaps(const GribGrid& grid, std::vector<int16_t>& terrainM,
     if (ni <= 0 || nj <= 0) return;
     const size_t count = static_cast<size_t>(ni) * static_cast<size_t>(nj);
 
-    std::vector<std::vector<int16_t>*> fields;
-    std::vector<int16_t> missing;
-    auto addField = [&](std::vector<int16_t>& field, int16_t missingValue) {
-        if (field.size() == count) {
-            fields.push_back(&field);
-            missing.push_back(missingValue);
-        }
-    };
-    addField(profile.t2mC, kMissingTemp);
-    addField(profile.t2mDewC, kMissingTemp);
-    for (auto& level : profile.levelC) addField(level, kMissingTemp);
-    addField(terrainM, kMissingTerrain);
-    if (fields.empty()) return;
-
-    // Two-pass Chebyshev distance transform that carries the index of the
-    // nearest seed cell, the same propagation the HRRR coverage fill uses.
-    constexpr uint8_t kFar = 255;
-    std::vector<uint8_t> distance(count, kFar);
-    std::vector<uint32_t> source(count, 0);
-    size_t seeds = 0;
-    for (size_t i = 0; i < count; ++i) {
-        for (size_t f = 0; f < fields.size(); ++f) {
-            if ((*fields[f])[i] != missing[f]) {
-                distance[i] = 0;
-                source[i] = static_cast<uint32_t>(i);
-                ++seeds;
-                break;
-            }
-        }
-    }
-    if (seeds == 0) return;
-    auto relax = [&](size_t i, size_t from) {
-        if (distance[from] < kFar && distance[from] + 1 < distance[i]) {
-            distance[i] = static_cast<uint8_t>(distance[from] + 1);
-            source[i] = source[from];
-        }
-    };
-    const size_t stride = static_cast<size_t>(ni);
-    for (long row = 0; row < nj; ++row) {
-        for (long col = 0; col < ni; ++col) {
-            const size_t i = static_cast<size_t>(row) * stride + static_cast<size_t>(col);
-            if (row > 0) {
-                if (col > 0) relax(i, i - stride - 1);
-                relax(i, i - stride);
-                if (col < ni - 1) relax(i, i - stride + 1);
-            }
-            if (col > 0) relax(i, i - 1);
-        }
-    }
-    for (long row = nj - 1; row >= 0; --row) {
-        for (long col = ni - 1; col >= 0; --col) {
-            const size_t i = static_cast<size_t>(row) * stride + static_cast<size_t>(col);
-            if (row < nj - 1) {
-                if (col < ni - 1) relax(i, i + stride + 1);
-                relax(i, i + stride);
-                if (col > 0) relax(i, i + stride - 1);
-            }
-            if (col < ni - 1) relax(i, i + 1);
-        }
-    }
-
     size_t filledCells = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (distance[i] == 0 || distance[i] > radius) continue;
-        ++filledCells;
-        const size_t from = source[i];
-        for (size_t f = 0; f < fields.size(); ++f) {
-            std::vector<int16_t>& field = *fields[f];
-            if (field[i] == missing[f]) field[i] = field[from];
-        }
-    }
+    size_t fieldsFilled = 0;
+    auto fill = [&](std::vector<int16_t>& field, int16_t missingValue) {
+        if (field.size() != count) return;
+        filledCells = std::max(
+            filledCells, sci::mrms::fillGapsSmooth(field, missingValue, ni, nj, radius));
+        ++fieldsFilled;
+    };
+    fill(profile.t2mC, kMissingTemp);
+    fill(profile.t2mDewC, kMissingTemp);
+    for (auto& level : profile.levelC) fill(level, kMissingTemp);
+    fill(terrainM, kMissingTerrain);
     logInfo("HRRR profile gap fill: radius=" + std::to_string(radius) +
-            " seed-cells=" + std::to_string(seeds) +
+            " fields=" + std::to_string(fieldsFilled) +
             " filled-cells=" + std::to_string(filledCells));
 }
 
@@ -2156,9 +2100,13 @@ struct MetarTypeGrid {
 // vote in a fence block; higher values discard real isolated snow.
 int hrrrAuthoritativeSnowBlockMin() { return 1; }
 
-// Authoritative HRRR range fill. A cell with no direct HRRR class takes the
-// nearest real HRRR class within this square radius. Ties prefer frozen and
-// snow classes over rain.
+// Authoritative HRRR range: how far (in native cells, near-Euclidean) from a
+// cell with a direct HRRR class the HRRR authority reaches. Inside it, a cell
+// with no direct class is typed from its own HRRR column
+// (classifyLocalColumn); the nearest real HRRR class is kept where the column
+// has a warm nose over a sub-freezing surface wet-bulb (rain, sleet and
+// freezing rain cannot be told apart from the column alone), and where the
+// cell has no usable column. Ties prefer frozen and snow classes over rain.
 long hrrrAuthoritativeCoverageCells() { return 25; }
 
 // A METAR temperature cannot fact-check a cell whose real HRRR terrain is far
@@ -2942,6 +2890,39 @@ bool profileSupportsSnowCorrection(const HrrrProfile& profile, size_t index,
            warmNose <= thresholds.warmNoseMaxC;
 }
 
+// Precipitation type from one cell's own HRRR column, for a cell where HRRR
+// has no class of its own (it is not precipitating there in the model) but a
+// class is needed because radar or a station sees precipitation. Order:
+//   1. snow: 2 m wet-bulb and warm nose on the cold side (the same
+//      snow-correction test that turns borrowed rain to snow),
+//   2. a warm nose over a surface wet-bulb at or below 0 C: the column alone
+//      cannot tell rain, sleet and freezing rain apart (in dry air at 2-6 C
+//      it called sleet under virga and beside stations reporting snow), so
+//      the nearest HRRR class is kept, and the profile gate then checks it.
+//      Sleet and freezing rain therefore appear only where HRRR's own
+//      microphysics has them in range,
+//   3. rain.
+// Returns kPrecipTypeEmpty when the column is incomplete.
+uint8_t classifyLocalColumn(const HrrrProfile& profile, size_t index, uint8_t borrowed,
+                            const SnowCorrectionThresholds& thresholds) {
+    if (!profile.valid() || index >= profile.t2mC.size() ||
+        index >= profile.t2mDewC.size()) {
+        return kPrecipTypeEmpty;
+    }
+    const double surface = profileTempC(profile.t2mC, index);
+    const double dew = profileTempC(profile.t2mDewC, index);
+    if (!std::isfinite(surface) || !std::isfinite(dew)) return kPrecipTypeEmpty;
+    const double warmNose = profileWarmNoseC(profile, index);
+    if (std::isnan(warmNose)) return kPrecipTypeEmpty;
+    const double wetBulb = wetBulbC(surface, dew);
+
+    if (wetBulb <= thresholds.wetBulbMaxC && warmNose <= thresholds.warmNoseMaxC) {
+        return kPrecipTypeSnow;
+    }
+    if (wetBulb <= 0.0 && warmNose >= 0.5) return borrowed;
+    return kPrecipTypeRain;
+}
+
 double rawForHrrrType(uint8_t type) {
     switch (type) {
         case kPrecipTypeRain: return kRawHrrrRain;
@@ -3060,7 +3041,9 @@ bool mergeHrrrTypes(GribData& precip, const HrrrTypes& hrrr,
 // it; weighted voting remains the fallback where no HRRR class is in range.
 // The MRMS PrecipFlag footprint defines which cells are valid precipitation:
 // HRRR chooses the type inside that footprint and never expands it. Direct HRRR
-// cells always outrank nearest-class range fill. Ties resolve MRMS > HRRR >
+// cells always outrank the range: a cell in range with no direct class is typed
+// from its own HRRR column, or takes the nearest class where it has no usable
+// column. Ties resolve MRMS > HRRR >
 // METAR. No cell is written unless a real source votes, and the reflectivity
 // mask still decides what is drawn. An optional full-domain result is produced
 // from the same votes without the MRMS footprint gate so single-site radars can
@@ -3210,64 +3193,27 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
             }
         }
         if (hrrrCoverageRadius > 0) {
-            // Exact Chebyshev-distance propagation in two passes. The nearest
-            // real HRRR class wins; equal distances prefer frozen/snow classes
-            // so rain does not outvote a real snow seed in a fence zone.
-            constexpr uint8_t kInfiniteDistance = 255;
-            auto relax = [&](uint8_t& current, uint8_t neighbor) {
-                if (neighbor < kInfiniteDistance &&
-                    static_cast<int>(neighbor) + 1 < current) {
-                    current = static_cast<uint8_t>(neighbor + 1);
-                }
-            };
-            std::vector<uint8_t> distance(count, kInfiniteDistance);
-            std::vector<uint8_t> bestDistance(count, kInfiniteDistance);
+            // Near-Euclidean (3-4 chamfer) distance per class, so the range
+            // is round and the border between two seeds' classes can run at
+            // any angle; a Chebyshev range painted one HRRR seed as a square
+            // up to 51 cells across. The nearest real HRRR class wins; equal
+            // distances prefer frozen/snow classes so rain does not outvote a
+            // real snow seed in a fence zone.
+            const uint32_t rangeUnits =
+                static_cast<uint32_t>(hrrrCoverageRadius) *
+                sci::mrms::kChamferOrthogonal;
+            std::vector<uint16_t> bestDistance(count, sci::mrms::kChamferInfinite);
+            std::vector<uint8_t> seed(count, 0);
             for (uint8_t type : {kPrecipTypeRain, kPrecipTypeSnow,
                                  kPrecipTypeSleet,
                                  kPrecipTypeFreezingRain}) {
-                std::fill(distance.begin(), distance.end(),
-                          kInfiniteDistance);
                 for (size_t i = 0; i < count; ++i) {
-                    if (hrrr->data[i] == type) distance[i] = 0;
+                    seed[i] = hrrr->data[i] == type ? 1 : 0;
                 }
-                for (long row = 0; row < nj; ++row) {
-                    for (long col = 0; col < ni; ++col) {
-                        const size_t index =
-                            static_cast<size_t>(row) * static_cast<size_t>(ni) +
-                            static_cast<size_t>(col);
-                        if (row > 0) {
-                            if (col > 0) {
-                                relax(distance[index], distance[index - ni - 1]);
-                            }
-                            relax(distance[index], distance[index - ni]);
-                            if (col < ni - 1) {
-                                relax(distance[index], distance[index - ni + 1]);
-                            }
-                        }
-                        if (col > 0) relax(distance[index], distance[index - 1]);
-                    }
-                }
-                for (long row = nj - 1; row >= 0; --row) {
-                    for (long col = ni - 1; col >= 0; --col) {
-                        const size_t index =
-                            static_cast<size_t>(row) * static_cast<size_t>(ni) +
-                            static_cast<size_t>(col);
-                        if (row < nj - 1) {
-                            if (col < ni - 1) {
-                                relax(distance[index], distance[index + ni + 1]);
-                            }
-                            relax(distance[index], distance[index + ni]);
-                            if (col > 0) {
-                                relax(distance[index], distance[index + ni - 1]);
-                            }
-                        }
-                        if (col < ni - 1) relax(distance[index], distance[index + 1]);
-                    }
-                }
+                const std::vector<uint16_t> distance =
+                    sci::mrms::chamferDistance(seed, ni, nj);
                 for (size_t i = 0; i < count; ++i) {
-                    if (distance[i] > static_cast<uint8_t>(hrrrCoverageRadius)) {
-                        continue;
-                    }
+                    if (distance[i] > rangeUnits) continue;
                     const bool better =
                         distance[i] < bestDistance[i] ||
                         (distance[i] == bestDistance[i] &&
@@ -3335,7 +3281,8 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
     uint32_t hrrrAuthoritativeCells = 0;
     uint32_t mrmsSnowOverrides = 0;
     uint32_t mrmsSnowIceKept = 0;
-    uint32_t borrowedColdSnowCells = 0;
+    uint32_t localColumnCells = 0;
+    uint32_t localColumnChanged = 0;
     uint32_t hrrrProfileRejects = 0;
     std::array<uint32_t, 6> hrrrProfileRejectsByType{};
     uint32_t metarFrozenRejects = 0;
@@ -3448,28 +3395,32 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
                 ? hrrrCoverage[i]
                 : static_cast<uint8_t>(kHrrrTypeEmpty);
 
-        // A range-filled (borrowed) HRRR class can come from a warmer valley
-        // or a lower slope up to hrrrAuthoritativeCoverageCells() away. Where
-        // the cell has no direct HRRR class and MRMS sees nothing (often a
-        // radar-blind valley), the cell's own HRRR column decides: if it
-        // passes the snow-correction test (2 m wet-bulb and warm nose on the
-        // cold side), a borrowed rain, sleet or freezing-rain class becomes
-        // snow. Sleet and freezing rain need a warm layer this column does not
-        // have. The METAR fact-check and profile gate below still apply.
-        bool borrowedColdSnow = false;
+        // Inside the HRRR range, a cell with no direct HRRR class is typed
+        // from its own HRRR column rather than given the nearest seed's class
+        // (classifyLocalColumn). A borrowed class from up to
+        // hrrrAuthoritativeCoverageCells() away painted whole patches one
+        // class, and could come from a warmer valley or a lower slope. The
+        // borrowed class stays only where the column is incomplete. The METAR
+        // fact-check and profile gate below still apply.
+        bool localColumn = false;
         if (profileUsable && i < profile->t2mC.size() && hrrr != nullptr &&
-            i < hrrr->data.size() && mrmsType == kPrecipTypeEmpty &&
-            (hrrrCoverageType == kPrecipTypeRain ||
-             hrrrCoverageType == kPrecipTypeSleet ||
-             hrrrCoverageType == kPrecipTypeFreezingRain)) {
+            i < hrrr->data.size() &&
+            hrrrCoverageType >= kPrecipTypeRain &&
+            hrrrCoverageType <= kPrecipTypeFreezingRain) {
             const uint8_t direct = hrrr->data[i];
             const bool directClass = direct >= kPrecipTypeRain &&
                                      direct <= kPrecipTypeFreezingRain;
-            if (!directClass &&
-                profileSupportsSnowCorrection(*profile, i, snowThresholds)) {
-                hrrrCoverageType = kPrecipTypeSnow;
-                borrowedColdSnow = true;
-                ++borrowedColdSnowCells;
+            if (!directClass) {
+                const uint8_t local = classifyLocalColumn(
+                    *profile, i, hrrrCoverageType, snowThresholds);
+                if (local != kPrecipTypeEmpty) {
+                    if (nationalCell) {
+                        ++localColumnCells;
+                        if (local != hrrrCoverageType) ++localColumnChanged;
+                    }
+                    hrrrCoverageType = local;
+                    localColumn = true;
+                }
             }
         }
         const bool haveHrrrCoverage =
@@ -3674,7 +3625,7 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
                         " mrms=" + std::to_string(mrmsType) +
                         " hrrr-direct=" + std::to_string(hrrr != nullptr ? hrrr->data[i] : 0) +
                         " hrrr-coverage=" + std::to_string(hrrrCoverageType) +
-                        " borrowed-cold-snow=" + std::to_string(borrowedColdSnow ? 1 : 0) +
+                        " hrrr-local-column=" + std::to_string(localColumn ? 1 : 0) +
                         " hrrr-t2m=" + fmt(t2) + " hrrr-td2m=" + fmt(d2) +
                         " hrrr-tw=" + fmt(wetBulbC(t2, d2)) +
                         " warm-nose=" + fmt(haveProfile ? profileWarmNoseC(*profile, i)
@@ -3727,7 +3678,8 @@ bool buildConsensusPrecipTypes(GribData& precip, const HrrrTypes* hrrr,
             " mrms-valid-cells=" + std::to_string(mrmsValidCells) +
             " hrrr-outside-mrms-skipped=" +
             std::to_string(hrrrOutsideMrmsSkipped) +
-            " borrowed-cold-snow-cells=" + std::to_string(borrowedColdSnowCells) +
+            " local-column-cells=" + std::to_string(localColumnCells) +
+            " local-column-changed=" + std::to_string(localColumnChanged) +
             " hrrr-profile-rejects=" + std::to_string(hrrrProfileRejects) +
             " (rain/snow/sleet/fr=" +
             std::to_string(hrrrProfileRejectsByType[kPrecipTypeRain]) + "/" +
