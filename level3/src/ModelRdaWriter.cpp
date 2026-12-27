@@ -126,9 +126,11 @@ bool ModelRdaWriter::Write(const std::string& filename,
     }
     
     int written = gzwrite(file, full_buffer.data(), static_cast<unsigned int>(full_buffer.size()));
-    gzclose(file);
-    
-    return written == static_cast<int>(full_buffer.size());
+    // zlib buffers: a full disk or I/O error may only show up when the last
+    // block is flushed in gzclose().
+    const bool closed = gzclose(file) == Z_OK;
+
+    return closed && written == static_cast<int>(full_buffer.size());
 }
 
 } // namespace sci::l3

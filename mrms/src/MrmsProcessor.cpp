@@ -4880,6 +4880,8 @@ bool processProduct(const Options& options, sqlite3* db, const ProductSpec& spec
     }
     if (!writeOk) {
         logError("RdaWriter failed for " + finalPath.string());
+        std::error_code rmEc;
+        fs::remove(tempPath, rmEc);  // never leave a partial frame behind
         return false;
     }
 
@@ -5007,6 +5009,8 @@ void writeSteeringWind(const Options& options,
         const fs::path tempPath = fs::path(finalPath.string() + ".tmp");
         if (!RdaWriter::Write(tempPath.string(), frame)) {
             logError("Failed to write steering wind " + finalPath.string());
+            std::error_code rmEc;
+            fs::remove(tempPath, rmEc);
             return;
         }
         std::error_code ec;
@@ -5218,6 +5222,8 @@ void processAnalysisProducts(const Options& options, sqlite3* db) {
         // An empty grid (no hail anywhere) is still a frame: it says "none".
         if (!RdaWriter::Write(tempPath.string(), frame)) {
             logError("RdaWriter failed for " + finalPath.string());
+            std::error_code rmEc;
+            fs::remove(tempPath, rmEc);
             continue;
         }
         std::error_code ec;
