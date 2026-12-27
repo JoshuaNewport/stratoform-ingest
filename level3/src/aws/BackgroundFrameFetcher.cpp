@@ -8,6 +8,7 @@
 #include "sci/l3/BufferPool.h"
 #include "sci/l3/RdaReader.h"
 #include "sci/l3/RdaWriter.h"
+#include "sci/l3/PrecipTypeSampling.h"
 #include "sci/aws/S3.h"
 #include <aws/sqs/model/ReceiveMessageRequest.h>
 #include <aws/sqs/model/DeleteMessageRequest.h>
@@ -74,8 +75,9 @@ constexpr double kSnowFallSpeedMs = 1.0;
 constexpr double kRainFallSpeedMs = 6.0;
 constexpr double kMaxDriftKm = 50.0;
 // Only the lowest tilt carries a precipitation type: that is the sample closest
-// to the ground. A station's lowest elevation is learned from what arrives,
-// over a two-hour window so a VCP change is picked up.
+// to the ground. A station's lowest elevation is learned from products that are
+// the lowest cut by definition (LowestTiltTracker); it is forgotten after two
+// hours without one, so a VCP change is picked up.
 constexpr int kLowestTiltWindowSeconds = 2 * 60 * 60;
 
 double normalizeLonDeg(double lon) {
@@ -236,30 +238,8 @@ struct PrecipGridCache {
     }
 };
 
-struct LowestTiltTracker {
-    std::mutex mutex;
-    // station -> elevation in tenths of a degree -> last time seen
-    std::map<std::string, std::map<long, std::time_t>> seen;
-
-    bool isLowest(const std::string& station, float elevation) {
-        const long tenth = std::lround(static_cast<double>(elevation) * 10.0);
-        const std::time_t now = std::time(nullptr);
-        std::lock_guard<std::mutex> lock(mutex);
-        auto& tilts = seen[station];
-        tilts[tenth] = now;
-        for (auto it = tilts.begin(); it != tilts.end();) {
-            if (now - it->second > kLowestTiltWindowSeconds) {
-                it = tilts.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        return !tilts.empty() && tenth <= tilts.begin()->first;
-    }
-};
-
 LowestTiltTracker& lowestTiltTracker() {
-    static LowestTiltTracker tracker;
+    static LowestTiltTracker tracker(kLowestTiltWindowSeconds);
     return tracker;
 }
 
@@ -302,12 +282,11 @@ struct GateGridCache {
         const double gridWest = static_cast<double>(grid.lon_min);
         const double gridNorth = static_cast<double>(grid.lat_max);
         for (uint32_t ray = 0; ray < radar.ray_count; ++ray) {
-            const double bearing = static_cast<double>(ray) * 360.0 /
-                                   static_cast<double>(radar.ray_count);
+            const double bearing = rayCenterBearingDeg(ray, radar.ray_count);
             for (uint32_t gate = 0; gate < radar.gate_count; ++gate) {
-                const double rangeKm = static_cast<double>(radar.first_gate_dist) +
-                                       static_cast<double>(gate) *
-                                           static_cast<double>(radar.gate_spacing);
+                const double rangeKm = gateCenterRangeKm(
+                    gate, static_cast<double>(radar.first_gate_dist),
+                    static_cast<double>(radar.gate_spacing));
                 double gateLat = 0.0;
                 double gateLon = 0.0;
                 singleSiteDestination(radar.latitude, radar.longitude, bearing,
@@ -443,7 +422,9 @@ bool generateSingleSitePrecipType(FrameStorageManager& storage,
                                   const std::string& mrmsDataDir,
                                   const RadarFrame& reflectivity,
                                   const std::string& station,
-                                  const std::string& timestamp) {
+                                  const std::string& timestamp,
+                                  uint16_t elevationNumber,
+                                  const std::string& awipsId) {
     const char* disabled = sci::core::getenv_compat("SC_L3_SINGLE_SITE_PRECIP_TYPE", "MRMS_SINGLE_SITE_PRECIP_TYPE");
     if (disabled != nullptr && std::strcmp(disabled, "0") == 0) {
         return false;
@@ -453,7 +434,10 @@ bool generateSingleSitePrecipType(FrameStorageManager& storage,
         reflectivity.product_code != 180) {
         return false;
     }
-    if (!lowestTiltTracker().isLowest(station, reflectivity.elevation)) {
+    if (!lowestTiltTracker().isLowest(
+            station, reflectivity.elevation,
+            LowestTiltTracker::definesLowest(reflectivity.product_code, elevationNumber, awipsId),
+            std::time(nullptr))) {
         return false;
     }
     const std::string basePath =
@@ -1456,7 +1440,9 @@ bool BackgroundFrameFetcher::fetch_and_process(const DiscoveryItem& item) {
             }
             try {
                 generateSingleSitePrecipType(*storage_, mrms_data_dir, frame, captured_station,
-                                             captured_timestamp);
+                                             captured_timestamp,
+                                             parser.product_description_block().elevation_number,
+                                             awipsIdFromKey(item.key));
             } catch (const std::exception& e) {
                 log_error("Single-site precipitation type failed for " +
                           captured_station + " @ " + captured_timestamp +
