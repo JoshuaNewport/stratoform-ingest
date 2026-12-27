@@ -8,6 +8,7 @@
 #include "sci/l3/BufferPool.h"
 #include "sci/l3/RdaReader.h"
 #include "sci/l3/RdaWriter.h"
+#include "sci/l3/StationFreshness.h"
 #include "sci/l3/DiscoveryKeyState.h"
 #include "sci/l3/PrecipTypeSampling.h"
 #include "sci/aws/S3.h"
@@ -634,6 +635,11 @@ void BackgroundFrameFetcher::start() {
     // or discovery keeps queueing work that no worker ever runs.
     if (thread_pool_) thread_pool_->restart();
     if (discovery_pool_) discovery_pool_->restart();
+    {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        started_at_ = std::chrono::system_clock::now();
+        stale_logged_.clear();
+    }
     is_running_.store(true);
 
     {
@@ -709,6 +715,7 @@ void BackgroundFrameFetcher::discovery_loop() {
             // never stalls discovery.
             if (++cleanup_counter_ >= CLEANUP_INTERVAL) {
                 request_storage_cleanup();
+                check_station_freshness();
                 cleanup_counter_ = 0;
             }
         }
@@ -733,6 +740,45 @@ void BackgroundFrameFetcher::request_storage_cleanup() {
     storage_->request_cleanup(max_frames, max_age);
 }
 
+void BackgroundFrameFetcher::check_station_freshness() {
+    std::set<std::string> monitored;
+    {
+        std::lock_guard<std::mutex> cfg_lock(config_mutex_);
+        monitored = config_.monitored_stations;
+    }
+    const auto now = std::chrono::system_clock::now();
+    std::vector<std::string> went_stale;
+    std::vector<std::string> recovered;
+    {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        const std::set<std::string> stale =
+            staleStations(monitored, station_last_fetch_time_, started_at_, now,
+                          stationStaleAfter());
+        for (const auto& station : stale) {
+            if (stale_logged_.insert(station).second) {
+                const bool never = station_last_fetch_time_.count(station) == 0;
+                went_stale.push_back(
+                    station + (never ? ": no frame since start (" : ": no frame for ") +
+                    std::to_string(secondsWithoutFrame(station, station_last_fetch_time_,
+                                                       started_at_, now) / 60) +
+                    (never ? " min)" : " min"));
+            }
+        }
+        for (auto it = stale_logged_.begin(); it != stale_logged_.end();) {
+            if (stale.count(*it) == 0) {
+                recovered.push_back(*it);
+                it = stale_logged_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto& line : went_stale) log_error("Station not delivering data: " + line);
+    for (const auto& station : recovered) {
+        std::cerr << "Station delivering data again: " << station << std::endl;
+    }
+}
+
 void BackgroundFrameFetcher::sqs_poll_loop() {
     log_info("Level III SQS discovery loop started");
     // Retention has to run here too: the S3 polling loop is the only other
@@ -752,6 +798,7 @@ void BackgroundFrameFetcher::sqs_poll_loop() {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_cleanup >= std::chrono::seconds(scan_interval * CLEANUP_INTERVAL)) {
             request_storage_cleanup();
+            check_station_freshness();
             last_cleanup = now;
         }
         // Brief pause between receives; ReceiveMessage already long-polls for up
@@ -1661,6 +1708,7 @@ json BackgroundFrameFetcher::get_statistics() const {
     }
     
     json station_stats = json::object();
+    json stale_list = json::array();
     {
         std::lock_guard<std::mutex> lock(stats_mutex_);
         std::set<std::string> monitored;
@@ -1668,6 +1716,13 @@ json BackgroundFrameFetcher::get_statistics() const {
             std::lock_guard<std::mutex> cfg_lock(config_mutex_);
             monitored = config_.monitored_stations;
         }
+        const auto now = std::chrono::system_clock::now();
+        const bool running = is_running_.load();
+        const std::set<std::string> stale =
+            running ? staleStations(monitored, station_last_fetch_time_, started_at_, now,
+                          stationStaleAfter())
+                    : std::set<std::string>{};
+        for (const auto& station : stale) stale_list.push_back(station);
         
         for (const auto& station : monitored) {
             json s_stat;
@@ -1702,11 +1757,21 @@ json BackgroundFrameFetcher::get_statistics() const {
                 }
             }
             if (!newest_key.empty()) s_stat["last_key"] = newest_key;
+
+            // Seconds without a frame (since start if it never delivered);
+            // stale after stationStaleAfter(). Only meaningful while running.
+            if (running) {
+                s_stat["seconds_since_last_frame"] = secondsWithoutFrame(
+                    station, station_last_fetch_time_, started_at_, now);
+            }
+            s_stat["stale"] = stale.count(station) > 0;
             
             station_stats[station] = s_stat;
         }
     }
     stats["station_stats"] = station_stats;
+    stats["stale_stations"] = stale_list;
+    stats["stale_after_seconds"] = stationStaleAfter().count();
     
     return stats;
 }

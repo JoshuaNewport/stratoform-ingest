@@ -198,6 +198,10 @@ private:
     std::map<std::string, uint64_t> station_frame_counts_; // station -> frame count
     std::map<std::string, uint64_t> station_failed_counts_; // station -> failure count
     std::map<std::string, std::chrono::system_clock::time_point> station_last_fetch_time_; // station -> last fetch time
+    // When start() last ran (baseline for stations that never delivered) and
+    // the stations already reported as stale in the log (both stats_mutex_).
+    std::chrono::system_clock::time_point started_at_{};
+    std::set<std::string> stale_logged_;
     mutable std::mutex stats_mutex_;
 
     void discovery_loop();
@@ -213,6 +217,9 @@ private:
     void sqs_poll_loop();
     // Asks the storage manager to apply the frame count and age limits.
     void request_storage_cleanup();
+    // Log once when a monitored station stops delivering frames (or never
+    // delivered since start) and once when it comes back.
+    void check_station_freshness();
     void poll_sqs_once();
     void delete_sqs_message(const std::string& receipt_handle);
     std::vector<DiscoveryItem> parse_s3_event_notification(const std::string& body);
