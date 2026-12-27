@@ -38,6 +38,12 @@ launcher in `<prefix>/bin`; `deploy/systemd/stratoform-feeds.service` runs it.
 | `verify` | 20 min | Model verification for the app's "model trust": AWC METAR cache (aviationweather.gov, keyless) against the stratoform-models runs on disk (see below) |
 
 A failed job keeps its last good output and is retried within two minutes.
+A job that succeeds with some of its sources missing (`fire_hotspots` with a
+FIRMS satellite down, `hms_fire` without yesterday's file) says so in a
+`"partial"` note on the collection and a `warning` in `status.json`. `hms_fire`
+fails once today's HMS file is still missing at 08Z. ArcGIS queries (WFIGS,
+NWPS, NHC) page past the services' record limit (2000 for WFIGS) and fail
+rather than return a truncated list.
 
 Gridded smoke is not here: stratoform-models writes HRRR `smoke` (near-surface
 MASSDEN) and `smokecol` (COLMD) as .RDA. The data server answers
