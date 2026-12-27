@@ -77,9 +77,13 @@ Level III RDA writer internally.
   observed reflectivity. A station's own present weather is taken as ground
   truth within about 6 km of it, and elsewhere rain and snow are re-checked
   against HRRR's surface wet-bulb corrected by nearby METAR temperatures and
-  the phase nearby stations report. It has been checked in several areas against METAR
-  reports and traffic cameras, but **testing is ongoing**: expect errors near
-  rain/snow lines, in sleet and freezing rain, and in complex terrain.
+  the phase nearby stations report. Where HRRR has no class of its own (the
+  model is dry there but radar is not), each cell is typed from its own HRRR
+  temperature column, interpolated smoothly between HRRR points; single-site
+  radars blend the four surrounding grid cells for each gate. It has been
+  checked in several areas against METAR reports and traffic cameras, but
+  **testing is ongoing**: expect errors near rain/snow lines, in sleet and
+  freezing rain, and in complex terrain.
 
 ## Quick start
 

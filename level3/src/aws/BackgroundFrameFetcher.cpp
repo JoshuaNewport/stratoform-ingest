@@ -351,6 +351,26 @@ uint16_t findNearestTypedCell(const ModelFrame& grid, const GateGridPoint& point
     return 1;
 }
 
+// Each gate's class is decided at the gate's own position from the four
+// surrounding grid cells (bilinearClass), not copied from the nearest cell:
+// near the radar dozens of gates share one 0.02-degree cell, and nearest-cell
+// sampling drew every class border as a staircase of cell edges. Where none of
+// the four cells has a class, the nearest class within
+// kSingleSiteNearestTypeRadius cells is used, as before.
+uint16_t sampleGateType(const ModelFrame& grid, const GateGridPoint& point) {
+    if (point.col == std::numeric_limits<float>::lowest() ||
+        point.row == std::numeric_limits<float>::lowest()) {
+        return 1;
+    }
+    const uint16_t blended = bilinearClass(
+        point.col, point.row, static_cast<long>(grid.nlon), static_cast<long>(grid.nlat),
+        [&](long col, long row) {
+            return grid.data[static_cast<size_t>(row) * grid.nlon + static_cast<size_t>(col)];
+        });
+    if (blended != 1) return blended;
+    return findNearestTypedCell(grid, point);
+}
+
 bool generateSingleSitePrecipType(FrameStorageManager& storage,
                                   const std::string& mrmsDataDir,
                                   const RadarFrame& reflectivity,
@@ -416,7 +436,7 @@ bool generateSingleSitePrecipType(FrameStorageManager& storage,
     for (size_t gate = 0; gate < typeFrame.data.size(); ++gate) {
         const uint16_t reflectivityLevel = reflectivity.data[gate];
         if (reflectivityLevel < minVisibleLevel) continue;
-        const uint16_t type = findNearestTypedCell(*grid, (*points)[gate]);
+        const uint16_t type = sampleGateType(*grid, (*points)[gate]);
         if (type < 2 || type > 5) continue;
         typeFrame.data[gate] = type;
         ++typedCells;

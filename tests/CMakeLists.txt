@@ -36,6 +36,8 @@ target_include_directories(models_latlon_wrap PRIVATE ${PROJECT_SOURCE_DIR}/mode
 # Header-only block sampling; needs no ecCodes.
 sci_add_test(mrms_grid_block mrms/test_grid_block.cpp)
 target_include_directories(mrms_grid_block PRIVATE ${PROJECT_SOURCE_DIR}/mrms/include)
+sci_add_test(mrms_profile_fill mrms/test_profile_fill.cpp)
+target_include_directories(mrms_profile_fill PRIVATE ${PROJECT_SOURCE_DIR}/mrms/include)
 
 # ----------------------------------------------------------------- aws ----
 if(TARGET sci_aws)
