@@ -1233,7 +1233,9 @@ struct SourceGrid {
 
 struct Message {
     SourceGrid grid;
-    std::vector<double> values;   // NaN where missing
+    // NaN where missing. float: a decoded HRRR field is 1.9 M points, and an
+    // hour needs a few hundred of them (#29); the output is 8/16-bit anyway.
+    std::vector<float> values;
     // U/V along the grid axes rather than east/north (HRRR, RRFS Lambert).
     bool uvGridRelative = false;
 };
@@ -1280,13 +1282,22 @@ bool decodeMessage(const std::string& bytes, Message& out) {
     if (ok && codes_get_size(h, "values", &n) == 0 &&
         n == static_cast<size_t>(out.grid.nx * out.grid.ny)) {
         out.values.resize(n);
-        if (codes_get_double_array(h, "values", out.values.data(), &n)) ok = false;
+#if defined(ECCODES_VERSION) && ECCODES_VERSION >= 23000
+        if (codes_get_float_array(h, "values", out.values.data(), &n)) ok = false;
+#else
+        {
+            std::vector<double> tmp(n);
+            if (codes_get_double_array(h, "values", tmp.data(), &n)) ok = false;
+            std::copy(tmp.begin(), tmp.end(), out.values.begin());
+        }
+#endif
         double missing = 9999;
         codes_get_double(h, "missingValue", &missing);
         long bitmap = 0;
         codes_get_long(h, "bitmapPresent", &bitmap);
+        const float missingF = static_cast<float>(missing);
         if (bitmap)
-            for (double& v : out.values) if (v == missing) v = std::nan("");
+            for (float& v : out.values) if (v == missingF) v = std::nanf("");
     } else {
         ok = false;
     }
@@ -1804,8 +1815,10 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
         if (it->second > 0) j.line.end = it->second - 1;
     }
 
-    // Download and decode in parallel.
-    std::map<std::string, Message> fields;
+    // Download in parallel; keep the compressed messages (a few hundred KB
+    // to a few MB each) and decode them batch by batch below, so an hour does
+    // not hold every decoded field at once (#29).
+    std::map<std::string, std::string> raw;
     std::mutex fieldsMutex;
     std::atomic<size_t> nextJob{0};
     std::atomic<bool> failed{false};
@@ -1819,33 +1832,70 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
                     failed = true;
                     continue;
                 }
-                Message msg;
-                if (!decodeMessage(bytes, msg)) {
-                    logError(std::string(m.station) + " " + name + ": could not decode " + jobs[k].key);
-                    continue;
-                }
                 std::lock_guard<std::mutex> lock(fieldsMutex);
-                fields.emplace(jobs[k].key, std::move(msg));
+                raw.emplace(jobs[k].key, std::move(bytes));
             }
         });
     }
     for (auto& w : workers) w.join();
-    // Non-fatal: keep any fields we did decode; products missing inputs are skipped below.
-    if (failed && fields.empty()) {
+    workers.clear();
+    // Non-fatal: keep any fields we did fetch; products missing inputs are skipped below.
+    if (failed && raw.empty()) {
         logError(std::string(m.station) + " " + name + ": download failed");
         return HourResult::Failed;
     }
-    if (fields.empty()) {
+    if (raw.empty()) {
         logError(std::string(m.station) + " " + name + ": index found but no matching fields decoded (check product names/levels)");
         return HourResult::Failed;
     }
+
+    // Decoded fields, each freed after the last product that uses it.
+    std::map<std::string, Message> fields;
+    std::map<std::string, int> uses;
+    for (const ProductSpec* p : wanted)
+        for (const auto& f : p->fields) ++uses[fieldKey(f)];
+    // Decodes, in parallel, the fields of wanted[from, to) not decoded yet.
+    auto decodeFor = [&](size_t from, size_t to) {
+        std::vector<std::string> keys;
+        for (size_t i = from; i < to; ++i)
+            for (const auto& f : wanted[i]->fields) {
+                const std::string key = fieldKey(f);
+                if (raw.count(key) && !fields.count(key) &&
+                    std::find(keys.begin(), keys.end(), key) == keys.end())
+                    keys.push_back(key);
+            }
+        std::vector<Message> decoded(keys.size());
+        std::vector<char> ok(keys.size(), 0);
+        std::atomic<size_t> next{0};
+        const int nThreads = std::max(1, std::min<int>(o.downloadThreads, static_cast<int>(keys.size())));
+        for (int t = 0; t < nThreads; ++t) {
+            workers.emplace_back([&]() {
+                for (size_t k; (k = next++) < keys.size();)
+                    ok[k] = decodeMessage(raw.at(keys[k]), decoded[k]) ? 1 : 0;
+            });
+        }
+        for (auto& w : workers) w.join();
+        workers.clear();
+        for (size_t k = 0; k < keys.size(); ++k) {
+            raw.erase(keys[k]);   // decoded once: the compressed bytes are done
+            if (ok[k]) fields.emplace(keys[k], std::move(decoded[k]));
+            else logError(std::string(m.station) + " " + name + ": could not decode " + keys[k]);
+        }
+    };
+    auto release = [&](const ProductSpec* p) {
+        for (const auto& f : p->fields) {
+            const std::string key = fieldKey(f);
+            if (--uses[key] <= 0) fields.erase(key);
+        }
+    };
 
     OutputGrid want = m.grid;
     if (m.station == std::string("HRRR")) want.step = o.gridStepDeg;
     const std::tm valid = addHours(cycle, fh);
     size_t written = 0;
 
-    for (const ProductSpec* p : wanted) {
+    // Builds and writes one product; true when it was written and indexed.
+    auto buildProduct = [&](const ProductSpec* p) -> bool {
         // A product's inputs share one source grid; products from different
         // files (GEFS 0.25 and 0.5 degree) are each mapped to the output grid.
         std::vector<const Message*> inputs;
@@ -1854,7 +1904,7 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
             if (it == fields.end() || (!inputs.empty() && !(it->second.grid == inputs.front()->grid))) break;
             inputs.push_back(&it->second);
         }
-        if (inputs.empty() || inputs.size() != p->fields.size()) continue;
+        if (inputs.empty() || inputs.size() != p->fields.size()) return false;
         const auto mapping = mappingFor(inputs.front()->grid, want);
         const double stepDeg = mapping->out.step;
 
@@ -1965,15 +2015,28 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
         const fs::path tmp = fs::path(finalPath.string() + ".tmp");
         if (!RdaWriter::Write(tmp.string(), frame)) {
             logError("RdaWriter failed for " + finalPath.string());
-            continue;
+            return false;
         }
         fs::rename(tmp, finalPath, ec);
         if (ec) {
             logError("Failed to publish " + finalPath.string());
-            continue;
+            return false;
         }
-        if (insertRow(db, m.station, *p, run, fileName)) ++written;
         (void)validCount;
+        return insertRow(db, m.station, *p, run, fileName);
+    };
+
+    // Products in table order, a batch at a time: decode the batch's new
+    // fields in parallel, write its products, free fields no later product
+    // needs. Peak memory is the fields live across a batch, not the hour.
+    constexpr size_t kBatch = 16;
+    for (size_t b = 0; b < wanted.size(); b += kBatch) {
+        const size_t e = std::min(wanted.size(), b + kBatch);
+        decodeFor(b, e);
+        for (size_t i = b; i < e; ++i) {
+            if (buildProduct(wanted[i])) ++written;
+            release(wanted[i]);
+        }
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     char tail[128];
