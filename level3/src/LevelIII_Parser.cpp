@@ -161,6 +161,11 @@ void ParseFeaturePayload(uint16_t packet_code, const std::vector<uint8_t>& paylo
             item.attributes.push_back(ReadInt16BE(payload, 4));
             item.attributes.push_back(ReadInt16BE(payload, 6));
             switch (item.attributes[0]) {
+                // MDA (NMD): 1/3 mesocyclone, 9/10 circulation of strength
+                // rank 5 or more; 2/4 3D correlated shear, 11 weaker
+                // circulation. The attribute word is the radius in 1/4 km.
+                case 1: case 3: case 9: case 10: item.kind = "meso"; break;
+                case 2: case 4: case 11: item.kind = "circulation"; break;
                 case 5: item.kind = "tvs_extrapolated"; break;
                 case 6: item.kind = "etvs_extrapolated"; break;
                 case 7: item.kind = "tvs_current"; break;

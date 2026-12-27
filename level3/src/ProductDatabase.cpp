@@ -52,6 +52,10 @@ void ProductDatabase::InitializeProducts() {
     add_product(58, "STI", "Storm Tracking Information", {"NST"}, "storm_tracks", "storm_tracks", false, {2, 6, 9, 15, 23, 24, 25, 8});
     add_product(59, "HI", "Hail Index", {"NHI"}, "hail_index", "hail_index", false, {13, 14, 15, 19, 8, 10});
     add_product(61, "TVS", "Tornado Vortex Signature", {"NTV"}, "tornado", "tornado", false, {12, 15, 20, 26, 8, 10});
+    // MDA mesocyclone detections (point features, packet 20 types 1-4 and
+    // 9-11) for StratoForm's storm cell card. Tiny files; like NHI/NTV they
+    // only carry features while the RPG detects circulations.
+    add_product(141, "MD", "Mesocyclone Detection", {"NMD"}, "mesocyclone", "mesocyclone", false, {20, 15, 8, 10, 1, 2});
     // Digital velocity (99) is only published above the super-res cuts, so it
     // is stored with super-res velocity (154): together they give StratoForm
     // one velocity product with every tilt (0.5-1.3 at 0.5 deg azimuth,

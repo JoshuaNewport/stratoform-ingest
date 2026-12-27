@@ -20,6 +20,7 @@ bool IsFeatureProduct(int16_t code) {
         case 58: // STI - Storm Tracking Information
         case 59: // HI - Hail Index
         case 61: // TVS - Tornado Vortex Signature
+        case 141: // MD - Mesocyclone Detection (NMD)
         case 143: // TRU - TVS Rapid Update
             return true;
         default:
