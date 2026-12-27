@@ -4,7 +4,8 @@
  * Readers (the StratoForm client, the HTTP servers, cleanup passes) only ever
  * see either the previous complete file or the new complete file, never a
  * partially written one. The temporary lives next to the destination
- * ("<name>.tmp") so the final rename stays on one filesystem and is atomic.
+ * ("<name>.<pid>-<n>.tmp", unique per call so concurrent writers of one file
+ * never share it) so the final rename stays on one filesystem and is atomic.
  *
  * Taken from the Level III FrameStorageManager precipitation-type writer.
  */
@@ -18,7 +19,7 @@
 
 namespace sci::core {
 
-/// Temporary path used while publishing `final_path`.
+/// A new temporary path for publishing `final_path` (different on every call).
 std::filesystem::path atomic_temp_path(const std::filesystem::path& final_path);
 
 /// Calls `writer(temp_path)`; if it returns true, renames the temporary over
