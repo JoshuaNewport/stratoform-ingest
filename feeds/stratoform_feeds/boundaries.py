@@ -96,7 +96,14 @@ def _boundaries(kind):
     return body
 
 
+def _job(kind):
+    # The cached file is rechecked every run (and refetched past 30 days), so
+    # the layer is current as of this run: stamp it with the run time. If the
+    # job fails, the stamp stops advancing and the app shows the layer's age.
+    return {"geojson": _boundaries(kind), "generated": iso_now()}
+
+
 JOBS = [
-    ("cwa", 86400, lambda: {"geojson": _boundaries("cwa")}),
-    ("fire_zones", 86400, lambda: {"geojson": _boundaries("fire_zones")}),
+    ("cwa", 86400, lambda: _job("cwa")),
+    ("fire_zones", 86400, lambda: _job("fire_zones")),
 ]
