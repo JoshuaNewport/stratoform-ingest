@@ -157,7 +157,7 @@ def generate_pipeline_diagram(output_path="docs/images/pipeline_diagram.png"):
               "CONUS grid, 0.02° every 120 s\n"
               "precip-type consensus:\n"
               "MRMS + HRRR + METAR votes\n"
-              "HRRR 850–700 mb steering winds")
+              "HRRR 1000–700 mb temperatures")
 
     for x in dx:
         draw_pro_arrow((x + dw / 2, bot(y_aws)), (x + dw / 2, top(y_dmn, h_dmn)))
@@ -172,7 +172,7 @@ def generate_pipeline_diagram(output_path="docs/images/pipeline_diagram.png"):
     draw_node(dx[1], y_root, dw, h_root, "$SC_DATA_ROOT/l3",
               "STATION/product/time/<tilt>.RDA\nindex.db (frames)\nretention per station + product", label_fs=16)
     draw_node(dx[2], y_root, dw, h_root, "$SC_DATA_ROOT/mrms",
-              "MRMS/mrms/product/time/0.0.RDA\nindex.db (frames)\nfull type grid + steering winds", label_fs=16)
+              "MRMS/mrms/product/time/0.0.RDA\nindex.db (frames)\nfull type grid for L3 precip type", label_fs=16)
 
     for x in dx:
         draw_pro_arrow((x + dw / 2, bot(y_dmn)), (x + dw / 2, top(y_root, h_root)))
