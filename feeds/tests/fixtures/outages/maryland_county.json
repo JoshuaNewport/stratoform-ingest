@@ -1,0 +1,24 @@
+[{"uid":"Allegany2026-12-28T09:46:10","area":"Allegany","outages":"453","customers":"37066","percent_out":"1.2221442831705607","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Anne_Arundel2026-12-28T09:46:10","area":"Anne Arundel","outages":"1230","customers":"265919","percent_out":"0.4625468657749164","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Baltimore2026-12-28T09:46:10","area":"Baltimore","outages":"1528","customers":"378347","percent_out":"0.4038620631325212","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Baltimore_City2026-12-28T09:46:10","area":"Baltimore City","outages":"939","customers":"285421","percent_out":"0.3289877058800859","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Calvert2026-12-28T09:46:10","area":"Calvert","outages":"5475","customers":"42236","percent_out":"12.962875272279572","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Caroline2026-12-28T09:46:10","area":"Caroline","outages":"0","customers":"16681","percent_out":"0.0","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Carroll2026-12-28T09:46:10","area":"Carroll","outages":"117","customers":"76719","percent_out":"0.1525045946897118","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Cecil2026-12-28T09:46:10","area":"Cecil","outages":"185","customers":"52205","percent_out":"0.3543721865721674","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Charles2026-12-28T09:46:10","area":"Charles","outages":"2624","customers":"78057","percent_out":"3.3616459766580835","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Dorchester2026-12-28T09:46:10","area":"Dorchester","outages":"118","customers":"20535","percent_out":"0.5746286827367908","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Frederick2026-12-28T09:46:10","area":"Frederick","outages":"1400","customers":"120395","percent_out":"1.1628389883300803","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Garrett2026-12-28T09:46:10","area":"Garrett","outages":"957","customers":"21445","percent_out":"4.462578689671251","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Harford2026-12-28T09:46:10","area":"Harford","outages":"314","customers":"116938","percent_out":"0.26851836015666425","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Howard2026-12-28T09:46:10","area":"Howard","outages":"121","customers":"140505","percent_out":"0.08611793174620119","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Kent2026-12-28T09:46:10","area":"Kent","outages":"0","customers":"12801","percent_out":"0.0","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Montgomery2026-12-28T09:46:10","area":"Montgomery","outages":"1412","customers":"391098","percent_out":"0.36103483014487414","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Prince_George's2026-12-28T09:46:10","area":"Prince George's","outages":"1614","customers":"360486","percent_out":"0.4477288993192523","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Queen_Anne's2026-12-28T09:46:10","area":"Queen Anne's","outages":"255","customers":"28909","percent_out":"0.882078245529074","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Somerset2026-12-28T09:46:10","area":"Somerset","outages":"0","customers":"11577","percent_out":"0.0","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"St._Mary's2026-12-28T09:46:10","area":"St. Mary's","outages":"7519","customers":"55768","percent_out":"13.482642375555876","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Talbot2026-12-28T09:46:10","area":"Talbot","outages":"89","customers":"24166","percent_out":"0.3682860216833568","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Washington2026-12-28T09:46:10","area":"Washington","outages":"7","customers":"54646","percent_out":"0.012809720748087691","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Wicomico2026-12-28T09:46:10","area":"Wicomico","outages":"1110","customers":"51441","percent_out":"2.1578118621333178","dt_stamp":"2026-12-28T09:46:10.000"}
+,{"uid":"Worcester2026-12-28T09:46:10","area":"Worcester","outages":"505","customers":"60960","percent_out":"0.8284120734908137","dt_stamp":"2026-12-28T09:46:10.000"}]

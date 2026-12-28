@@ -36,8 +36,10 @@ launcher in `<prefix>/bin`; `deploy/systemd/stratoform-feeds.service` runs it.
 | `swpc_ovation`, `swpc_rtsw`, `swpc_kp` | 5 / 2 / 30 min | NOAA SWPC: OVATION aurora forecast (+ history of every forecast time, last 6 h), real-time solar wind and IMF (last 2 h), planetary Kp forecast (see below). `--only swpc` runs all three |
 | `cwa`, `fire_zones` | daily (file kept 30 days) | NWS AWIPS shapefiles |
 | `verify` | 20 min | Model verification for the app's "model trust": AWC METAR cache (aviationweather.gov, keyless) against the stratoform-models runs on disk (see below) |
+| `power_outages` | 30 min | Customers without power by county from Cal OES, State of Maryland, MEMA and Duke Energy (see below) |
 
-A failed job keeps its last good output and is retried within two minutes.
+A failed job keeps its last good output and is retried within two minutes
+(`power_outages` waits its full 30 minutes, see below).
 Every `latest/<id>.geojson` carries a top-level `"generated"` (UTC) within its
 last 400 bytes, the time the job last built or confirmed it; the app reads it to
 show each layer's age. A failed job does not touch the file, so `generated`
@@ -80,7 +82,7 @@ feeds/
 ├── status.json                      last attempt, success, failure and output stamp per job
 ├── glm/YYYYMMDD_HH0000.json.gz       GLM lightning of one UTC hour, last 24 h
 ├── swpc/                            NOAA SWPC space weather (aurora, Kp, solar wind)
-└── cache/                           converted boundary files
+└── cache/                           converted boundary files, outage counties and last good outage sources
 ```
 
 ### GLM lightning
@@ -132,6 +134,64 @@ Data server routes: `/api/feeds/swpc/ovation_latest.json`,
 `/api/feeds/swpc/kp_forecast.json`, `/api/feeds/swpc/rtsw_wind.json`,
 `/api/feeds/swpc/rtsw_mag.json`. The history keeps building only while the
 daemon runs; after a fresh start it holds just the newest frame.
+
+### Power outages (`power_outages`)
+
+`latest/power_outages.geojson`: one polygon per county that has a source, from
+these keyless sources whose terms allow public reuse:
+
+| Source | Covers | Count includes | Terms |
+| --- | --- | --- | --- |
+| Cal OES `Power_Outages_(View)` FeatureServer, layer 2 | California, 58 counties | PG&E, SCE, SDG&E and SMUD customers | Public use |
+| Maryland open data `uxq4-6wxf` (newest `dt_stamp`) | Maryland, 23 counties and Baltimore City | All Maryland electric utilities | Public domain |
+| MEMA `power_outage_public.csv` | Massachusetts, 14 counties | Eversource, National Grid and Unitil customers; no municipal light plants | State publication |
+| Duke Energy `Duke_Energy_Distribution_Outages_Public` FeatureServer, layer 1 | Duke's counties in NC, SC, FL, IN, OH, KY, TN, GA (about 324) | Duke Energy customers | "Public, please cite Duke Energy. Data not for resale." |
+
+Feature properties: `fips`, `state`, `county`, `customersOut`,
+`customersServed` and `percentOut` (null where the source gives no customer
+total: Cal OES, MEMA), `source`, `credit`, `scope` (whose customers the count
+includes), `asOf` (the source's own data time, UTC), `stale`, `etr` (Duke only),
+plus `_title` / `_body` / `_color` (colour by customers out). The collection
+carries `coverage` (a county not in the file has no source, which is not the
+same as no outages), `sources` (per source: `ok`, `asOf`, `counties`, `error`,
+`lastGood`, `unmatched`), `credits` and `terms`.
+
+- Counties come from the Census cartographic boundary file
+  `cb_<year>_us_county_20m.zip` (last three vintages tried), cached as
+  `cache/outage_counties.json` for 90 days, and are joined by state and name
+  (letters only, so "St. Mary's" and "ST MARYS" match; Maryland's "Baltimore"
+  is Baltimore County and "Baltimore City" the city). Names that do not match
+  are listed under `unmatched` and in the `partial` note.
+- Maryland's `dt_stamp` and MEMA's `Last Updated` are Eastern wall-clock
+  times with no offset and are converted to UTC. Duke's `ETR` strings have no
+  zone either and are taken as UTC: as Eastern time, `START_TIME` on the same
+  service would be in the future (checked 2026-12-28). Cal OES and Duke `asOf`
+  is the layer's `editingInfo.dataLastEditDate`.
+- MEMA lists only towns with customers out; a Massachusetts county with no
+  rows is zero for the listed utilities, at the file's `Last-Modified` time.
+- A county is covered by one feature. A source that counts every customer
+  (Maryland) replaces partial sources in its counties; partial sources count
+  different utilities and add up. No two sources overlap today.
+- Polled once every 30 minutes, and a failed run waits 30 minutes too (no
+  two-minute retry): seven requests per run across the four sources,
+  plus the Census file once every 90 days.
+- A source whose data is more than 60 minutes old when the job runs is marked
+  `stale` and named in `partial`. The sources refresh every 15-30 minutes, so
+  fresh data is at most about 30 minutes old at fetch time; between runs it
+  ages up to 30 minutes more, so the app should judge age from `asOf` and not
+  rely on `stale` alone. A
+  failed source keeps its last good counties (`cache/outages_<source>.json`)
+  with their original `asOf`; one with no earlier data is left out, so its
+  counties show as having no source. A source that returns far fewer counties
+  than it covers fails. The job fails only when every source fails.
+- Duke Energy must be credited wherever its data is shown, and the layer must
+  not be put behind a paid tier.
+
+Not used: DOE/ORNL ODIN (the national source, but frozen at 2026-12-08 when
+this was written), FEMA's EAGLE-I service (needs a token), poweroutage.us
+(paid), and aggregates of scraped utility outage maps such as MassOutage
+(most of their utilities grant no reuse). VTOutages (all Vermont utilities)
+waits on its operator and terms.
 
 ## Environment
 
