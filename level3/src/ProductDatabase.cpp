@@ -84,6 +84,11 @@ void ProductDatabase::InitializeProducts() {
     // TDWR reflectivity like any other site's.
     add_product(180, "TDR", "TDWR Digital Reflectivity", {"TZ0", "TZ1", "TZ2"}, "digital_reflectivity_long", "super_res_reflectivity", true, {16});
     add_product(182, "TDV", "TDWR Digital Velocity", {"TV0", "TV1", "TV2"}, "digital_velocity_long", "super_res_velocity", true, {16});
+    // TDWR long-range reflectivity: one low tilt out to about 225 nm (300 m
+    // gates) from the radar's long-pulse surveillance scan, where TZ0-TZ2
+    // reach about 48 nm. Stored under its own id so StratoForm offers it as
+    // a separate product; it does not feed precipitation type.
+    add_product(186, "TZL", "TDWR Long Range Reflectivity", {"TZL"}, "digital_reflectivity_long", "digital_reflectivity_long", true, {16});
     // Internal: station precipitation type generated from MRMS consensus.
     add_product(199, "PCT", "Precipitation Type", {}, "precip_type", "precip_type", true, {8});
 }
