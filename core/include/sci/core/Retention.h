@@ -3,8 +3,8 @@
  * past what the StratoForm client can use.
  *
  * The client asks the data server for at most kClientFrameLimit frames of a
- * product (serve.py MAX_INDEX_LIMIT), and loops cover hours, not days. Every
- * daemon therefore keeps, per station and product, the newest
+ * product tilt (serve.py MAX_INDEX_LIMIT), and loops cover hours, not days.
+ * Every daemon therefore keeps, per station, product and tilt, the newest
  * kClientFrameLimit frames and nothing older than max_frame_age_hours().
  * Frame directories are named by UTC timestamp (YYYYMMDD_HHMMSS), so age is
  * read from the name.
@@ -18,7 +18,7 @@
 
 namespace sci::core {
 
-/// Frames per product the client reads (serve.py MAX_INDEX_LIMIT).
+/// Frames per product tilt the client reads (serve.py MAX_INDEX_LIMIT).
 inline constexpr int kClientFrameLimit = 90;
 
 /// Default oldest frame kept, in hours.
