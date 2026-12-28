@@ -28,13 +28,14 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import aviation, boundaries, glm, hazards, swpc, verify, airquality, smoke
+from . import aviation, boundaries, glm, hazards, swpc, verify, airquality, smoke, outages
 from .common import iso_now, read_generated, stamp_generated, write_atomic
 
 log = logging.getLogger("feeds")
 
 OWNER = "feeds"
 OTHER_OWNERS = ("l2", "l3", "mrms", "models")
+RETRY_AFTER = 120  # seconds before a failed job runs again, unless the job sets its own
 
 
 def _writable(path):
@@ -91,9 +92,15 @@ class Runner:
         self.status_lock = threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="feed")
         self.jobs = []      # [fid, interval, fn, next_due, running]
-        for module in (aviation, hazards, glm, boundaries, swpc, verify, smoke, airquality):
-            for fid, interval, fn in module.JOBS:
+        # A JOBS entry may add a fourth item: seconds to wait before retrying
+        # a failed run (default: the interval, at most RETRY_AFTER). Sources
+        # that ask to be polled rarely set it to their interval.
+        self.retry = {}
+        for module in (aviation, hazards, glm, boundaries, swpc, verify, smoke, airquality, outages):
+            for fid, interval, fn, *rest in module.JOBS:
                 self.jobs.append([fid, interval, fn, 0.0, False])
+                if rest:
+                    self.retry[fid] = rest[0]
 
     def _load_status(self):
         try:
@@ -157,7 +164,7 @@ class Runner:
             log.warning("%s failed after %.1fs: %s", fid, time.time() - t0, e)
             self._record(fid, False, e, time.time() - t0)
             # Retry sooner than the full interval, but not in a tight loop.
-            job[3] = time.time() + min(job[1], 120)
+            job[3] = time.time() + self.retry.get(fid, min(job[1], RETRY_AFTER))
         finally:
             job[4] = False
 
@@ -243,8 +250,8 @@ def main(argv=None):
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     if args.list:
-        for module in (aviation, hazards, glm, boundaries, swpc, verify, smoke, airquality):
-            for fid, interval, _fn in module.JOBS:
+        for module in (aviation, hazards, glm, boundaries, swpc, verify, smoke, airquality, outages):
+            for fid, interval, _fn, *_retry in module.JOBS:
                 print(f"{fid:20s} every {interval}s")
         return 0
 
@@ -253,6 +260,7 @@ def main(argv=None):
     log.info("data root %s (%s)", root, why)
     boundaries.CACHE_DIR = root / "cache"
     airquality.CACHE_DIR = root / "cache"
+    outages.CACHE_DIR = root / "cache"
     glm.DIR = root / "glm"
     glm.LATEST = root / "latest"
     swpc.DIR = root / "swpc"

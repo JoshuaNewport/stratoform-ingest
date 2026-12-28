@@ -7,6 +7,7 @@ Run from the repo root:  python3 -m unittest discover -s feeds/tests
 import json
 import sys
 import tempfile
+import time
 import threading
 import unittest
 from pathlib import Path
@@ -100,6 +101,22 @@ class RunnerTests(unittest.TestCase):
         st = self.status()["sigmet"]
         self.assertNotIn("error", st)
         self.assertNotIn("failures", st)
+
+    def test_failed_job_retry_delay(self):
+        def boom():
+            raise RuntimeError("upstream down")
+        r = self.runner([("sigmet", boom), ("power_outages", boom)])
+        r.retry = {"power_outages": 1800}
+        t0 = time.time()
+        r._run(r.jobs[0])
+        r._run(r.jobs[1])
+        self.assertAlmostEqual(r.jobs[0][3] - t0, 60, delta=5)     # min(interval, RETRY_AFTER)
+        self.assertAlmostEqual(r.jobs[1][3] - t0, 1800, delta=5)   # the job's own delay
+
+    def test_jobs_with_retry_delay_load(self):
+        r = daemon.Runner(self.root, 1)
+        self.assertEqual(r.retry.get("power_outages"), 900)
+        self.assertIn("power_outages", [j[0] for j in r.jobs])
 
     def test_job_supplied_stamp(self):
         r = self.runner([("cwa", lambda: {"geojson": collection(2), "generated": "2031-05-06T07:08:09Z"})])
