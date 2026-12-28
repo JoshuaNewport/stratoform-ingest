@@ -81,6 +81,15 @@ int main() {
         h = header(base / "KTLX" / "precipitation_type" / ts / "0.5.RDA");
         assert(h["p"] == "precipitation_type");
 
+        // Typed from TDWR long-range reflectivity: its own product beside it.
+        sci::l3::RadarFrame longType = type;
+        longType.station_id = "TOKC";
+        longType.product_name = "precipitation_type_long";
+        assert(storage.save_precipitation_type_frame(longType));
+        h = header(base / "TOKC" / "precipitation_type_long" / ts / "0.5.RDA");
+        assert(h["p"] == "precipitation_type_long");
+        assert(!fs::exists(base / "TOKC" / "precipitation_type"));
+
         // Without an override the writer still uses the code's category.
         const fs::path hhc = base / "hhc.RDA";
         assert(sci::l3::RdaWriter::Write(hhc.string(), type));

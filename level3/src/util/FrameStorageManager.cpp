@@ -429,7 +429,10 @@ bool FrameStorageManager::save_frame_bitmask(const std::string& station, int16_t
 }
 
 bool FrameStorageManager::save_precipitation_type_frame(const RadarFrame& frame, sqlite3* db) {
-    const std::string storage_category = "precipitation_type";
+    // TDWR long-range reflectivity has its own type product beside it.
+    const std::string storage_category =
+        frame.product_name == "precipitation_type_long" ? "precipitation_type_long"
+                                                         : "precipitation_type";
     std::string dir;
     {
         std::lock_guard<std::mutex> lock(base_path_mutex_);
@@ -449,8 +452,8 @@ bool FrameStorageManager::save_precipitation_type_frame(const RadarFrame& frame,
     const bool existed = fs::exists(final_path, ec);
     const size_t old_size = existed ? fs::file_size(final_path, ec) : 0;
     std::string publish_error;
-    if (!sci::core::atomic_publish(final_path, [&frame](const fs::path& temp_path) {
-            return RdaWriter::Write(temp_path.string(), frame, "precipitation_type");
+    if (!sci::core::atomic_publish(final_path, [&frame, &storage_category](const fs::path& temp_path) {
+            return RdaWriter::Write(temp_path.string(), frame, storage_category.c_str());
         }, &publish_error)) {
         log_error("Failed to publish precipitation type frame " + final_path.string() +
                   ": " + publish_error);
