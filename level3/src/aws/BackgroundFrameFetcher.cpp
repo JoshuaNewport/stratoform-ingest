@@ -65,6 +65,7 @@ namespace {
 // but has no MRMS footprint gate; the local radar reflectivity is the only
 // visibility mask.
 constexpr int16_t kSingleSitePrecipProductCode = 177;  // HHC category
+constexpr int16_t kTdwrLongRangeProductCode = 186;      // TZL
 constexpr float kSingleSitePrecipQMin = 0.0f;
 constexpr float kSingleSitePrecipQMax = 255.0f;
 constexpr double kSingleSiteMinVisibleDbz = -20.0;
@@ -382,12 +383,16 @@ bool generateSingleSitePrecipType(FrameStorageManager& storage,
     if (disabled != nullptr && std::strcmp(disabled, "0") == 0) {
         return false;
     }
-    // 94/153: WSR-88D reflectivity; 180: TDWR reflectivity (TZ0-TZ2).
+    // 94/153: WSR-88D reflectivity; 180: TDWR reflectivity (TZ0-TZ2);
+    // 186: TDWR long-range reflectivity (TZL), stored as its own product.
+    const bool longRange = reflectivity.product_code == kTdwrLongRangeProductCode;
     if (reflectivity.product_code != 94 && reflectivity.product_code != 153 &&
-        reflectivity.product_code != 180) {
+        reflectivity.product_code != 180 && !longRange) {
         return false;
     }
-    if (!lowestTiltTracker().isLowest(
+    // TZL is a single sweep, so every frame is the one to type; the tracker
+    // decides the lowest tilt among a volume's TZ0-TZ2 cuts only.
+    if (!longRange && !lowestTiltTracker().isLowest(
             station, reflectivity.elevation,
             LowestTiltTracker::definesLowest(reflectivity.product_code, elevationNumber, awipsId),
             std::time(nullptr))) {
@@ -417,7 +422,7 @@ bool generateSingleSitePrecipType(FrameStorageManager& storage,
     RadarFrame typeFrame;
     typeFrame.station_id = station;
     typeFrame.product_code = kSingleSitePrecipProductCode;
-    typeFrame.product_name = "precipitation_type";
+    typeFrame.product_name = longRange ? "precipitation_type_long" : "precipitation_type";
     typeFrame.timestamp = timestamp;
     typeFrame.elevation = reflectivity.elevation;
     typeFrame.ray_count = reflectivity.ray_count;

@@ -101,9 +101,10 @@ public:
     bool save_feature_frame(const FeatureFrame& frame, sqlite3* db = nullptr);
 
     // Write a station polar precipitation-type overlay into the explicit
-    // "precipitation_type" product directory. The category is not derivable
-    // from the HHC product code, which maps to hydrometeor_classification for
-    // native Level III data.
+    // "precipitation_type" product directory, or "precipitation_type_long"
+    // when frame.product_name says so (typed from TDWR long-range
+    // reflectivity). The category is not derivable from the HHC product
+    // code, which maps to hydrometeor_classification for native Level III data.
     bool save_precipitation_type_frame(const RadarFrame& frame, sqlite3* db = nullptr);
 
     bool save_volumetric_bitmask(
