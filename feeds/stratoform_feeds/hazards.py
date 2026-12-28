@@ -4,6 +4,7 @@ NASA FIRMS satellite fire detections."""
 import csv
 import io
 import json
+import re
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
@@ -81,25 +82,203 @@ def _percent_number(value):
     return f"{number:g}"
 
 
+# NHC's GTWO KMZ carries the disturbance number and the outlook text, which
+# the MapServer layers do not; areas are matched to it by position.
+GTWO_KMZ = {"Atlantic": "https://www.nhc.noaa.gov/xgtwo/gtwo_atl.kmz",
+            "Eastern Pacific": "https://www.nhc.noaa.gov/xgtwo/gtwo_pac.kmz",
+            "Central Pacific": "https://www.nhc.noaa.gov/xgtwo/gtwo_cpac.kmz"}
+GTWO_MAX_KML_BYTES = 20 * 1024 * 1024
+GTWO_MATCH_DEG = 1.5
+
+
+def _local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def _kml_coords(text):
+    pts = []
+    for tok in (text or "").split():
+        parts = tok.split(",")
+        try:
+            pts.append((float(parts[0]), float(parts[1])))
+        except (ValueError, IndexError):
+            continue
+    return pts
+
+
+def _mean_point(pts):
+    if not pts:
+        return None
+    return (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+
+
+def parse_gtwo_kml(kml_bytes):
+    """Placemarks of a GTWO KML as dicts: kind ("area" or "point"), centre
+    (lon, lat) and the ExtendedData fields."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(kml_bytes)
+    marks = []
+    for pm in root.iter():
+        if _local(pm.tag) != "Placemark":
+            continue
+        data = {}
+        kind, pts = None, []
+        for el in pm.iter():
+            name = _local(el.tag)
+            if name == "Data" and el.get("name"):
+                val = next((c.text for c in el if _local(c.tag) == "value"), None)
+                data[el.get("name")] = (val or "").strip()
+            elif name == "Polygon" and kind is None:
+                kind = "area"
+                ring = next((c for c in el.iter() if _local(c.tag) == "coordinates"), None)
+                pts = _kml_coords(ring.text if ring is not None else "")
+            elif name == "Point" and kind is None:
+                kind = "point"
+                c = next((c for c in el.iter() if _local(c.tag) == "coordinates"), None)
+                pts = _kml_coords(c.text if c is not None else "")
+        centre = _mean_point(pts)
+        if kind and centre and data:
+            marks.append({"kind": kind, "centre": centre, "data": data})
+    return marks
+
+
+def fetch_gtwo(basin):
+    """GTWO placemarks for a basin, or raise."""
+    import zipfile
+    raw = http_get(GTWO_KMZ[basin], timeout=40)
+    marks = []
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        for info in z.infolist():
+            if not info.filename.lower().endswith(".kml"):
+                continue
+            if info.file_size > GTWO_MAX_KML_BYTES:
+                raise RuntimeError(f"GTWO KML {info.filename} too large ({info.file_size} bytes)")
+            marks.extend(parse_gtwo_kml(z.read(info)))
+    return marks
+
+
+_SYSTEM_RE = re.compile(r"^\s*\d+\.\s*(?P<name>[^:()]+?)\s*(?:\((?P<invest>[A-Z]{2}\d{2})\))?\s*:\s*")
+_NEXT_RE = re.compile(r"next (?:special )?tropical weather outlook will be issued by ([^.]+)\.", re.I)
+_CHANCE_LINE_RE = re.compile(r"^\s*\*?\s*formation chance through", re.I)
+
+
+def split_discussion(text):
+    """NHC outlook text -> (system name, invest id, summary, full text, next
+    outlook phrase). The summary is the paragraph without the numbered
+    heading or the "Formation chance through ..." lines. Missing parts are
+    empty strings."""
+    lines_ = [" ".join(l.split()) for l in str(text or "").splitlines()]
+    lines_ = [l for l in lines_ if l]
+    full = "\n".join(lines_)
+    if not full:
+        return "", "", "", "", ""
+    name = invest = ""
+    m = _SYSTEM_RE.match(lines_[0])
+    if m:
+        name = m.group("name").strip()
+        invest = m.group("invest") or ""
+        lines_[0] = lines_[0][m.end():]
+    summary = " ".join(l for l in lines_ if l and not _CHANCE_LINE_RE.match(l)).strip()
+    nm = _NEXT_RE.search(full)
+    return name, invest, summary, full, (nm.group(1).strip() if nm else "")
+
+
+def _centre_of(geom):
+    if not geom:
+        return None
+    t, c = geom.get("type"), geom.get("coordinates")
+    try:
+        if t == "Point":
+            return (float(c[0]), float(c[1]))
+        if t == "Polygon":
+            return _mean_point([(float(p[0]), float(p[1])) for p in c[0]])
+        if t == "MultiPolygon":
+            return _mean_point([(float(p[0]), float(p[1])) for p in c[0][0]])
+    except (TypeError, ValueError, IndexError):
+        return None
+    return None
+
+
+def match_gtwo(kind, centre, marks):
+    """The GTWO placemark of the same kind nearest to centre, if close enough."""
+    if centre is None:
+        return None
+    best, best_d = None, GTWO_MATCH_DEG
+    for m in marks:
+        if m["kind"] != kind:
+            continue
+        d = ((m["centre"][0] - centre[0]) ** 2 + (m["centre"][1] - centre[1]) ** 2) ** 0.5
+        if d <= best_d:
+            best, best_d = m, d
+    return best
+
+
+def _int_or_none(text):
+    n = _percent_number(text)
+    if n == "":
+        return None
+    v = float(n)
+    return int(v) if v.is_integer() else v
+
+
 def build_nhc_outlook():
-    feats = []
+    raw = []
     for layer, kind in ((3, "area"), (398, "motion"), (2, "point")):
         for f in arcgis(NHC_MS + str(layer)):
-            p = f.get("properties", {})
-            risk = str(p.get("risk7day") or p.get("risk2day") or "").lower()
-            color = RISK_COLORS.get(risk, "#ffd400")
-            prob2 = _percent_number(p.get("prob2day"))
-            prob7 = _percent_number(p.get("prob7day"))
-            body = lines(
-                f"Basin {p.get('basin', '')}",
-                f"2-day formation chance {prob2}% ({p.get('risk2day', '')})" if prob2 else "",
-                f"7-day formation chance {prob7}% ({p.get('risk7day', '')})" if prob7 else "",
-                f"Issued {fmt_utc(from_epoch_ms(p.get('idp_filedate')))}" if p.get("idp_filedate") else "",
-            )
-            feats.append(feature(round_geom(f.get("geometry")), kind=kind,
-                                 _title="NHC tropical weather outlook", _body=body, _color=color,
-                                 _label=prob7))
-    return _geojson_out(fc(feats))
+            raw.append((kind, f))
+
+    gtwo, missing = {}, []
+    for basin in sorted({str(f.get("properties", {}).get("basin") or "") for k, f in raw if k != "motion"}):
+        if basin not in GTWO_KMZ:
+            continue
+        try:
+            gtwo[basin] = fetch_gtwo(basin)
+        except Exception as e:  # noqa: BLE001 - any failure only loses the text
+            log.warning("NHC GTWO %s unavailable: %s", basin, e)
+            missing.append(basin)
+
+    feats = []
+    for kind, f in raw:
+        p = f.get("properties", {})
+        risk = str(p.get("risk7day") or p.get("risk2day") or "").lower()
+        color = RISK_COLORS.get(risk, "#ffd400")
+        prob2 = _percent_number(p.get("prob2day"))
+        prob7 = _percent_number(p.get("prob7day"))
+        issued = from_epoch_ms(p.get("idp_filedate")) if p.get("idp_filedate") else None
+        basin = str(p.get("basin") or "")
+        body = lines(
+            f"Basin {basin}",
+            f"2-day formation chance {prob2}% ({p.get('risk2day', '')})" if prob2 else "",
+            f"7-day formation chance {prob7}% ({p.get('risk7day', '')})" if prob7 else "",
+            f"Issued {fmt_utc(issued)}" if issued else "",
+        )
+        geom = round_geom(f.get("geometry"))
+        props = {"kind": kind, "_title": "NHC tropical weather outlook", "_body": body,
+                 "_color": color, "_label": prob7, "basin": basin}
+        if prob2:
+            props["prob2day"] = _int_or_none(prob2)
+        if prob7:
+            props["prob7day"] = _int_or_none(prob7)
+        for key in ("risk2day", "risk7day"):
+            if p.get(key):
+                props[key] = str(p[key])
+        if issued:
+            props["issued"] = issued.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if kind != "motion" and basin in gtwo:
+            m = match_gtwo(kind, _centre_of(f.get("geometry")), gtwo[basin])
+            if m:
+                d = m["data"]
+                name, invest, summary, full, nxt = split_discussion(d.get("Discussion", ""))
+                for key, val in (("disturbance", d.get("Disturbance", "")), ("system", name),
+                                 ("invest", invest), ("summary", summary),
+                                 ("discussion", full), ("next_outlook", nxt)):
+                    if val:
+                        props[key] = val
+        feats.append(feature(geom, **props))
+    out = fc(feats)
+    if missing:
+        out["partial"] = f"NHC outlook text unavailable for {', '.join(missing)}"
+    return _partial_out(out)
 
 
 GAUGE_COLORS = {"action": "#ffe600", "minor": "#ff9900", "moderate": "#ff0000", "major": "#cc33ff"}
