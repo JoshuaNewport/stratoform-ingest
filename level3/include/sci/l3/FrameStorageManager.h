@@ -74,8 +74,8 @@ public:
     void shutdown_async_storage();
 
     // Non-blocking: queues a cleanup run on the storage manager's own thread.
-    // Keeps the newest max_frames_per_station frames of each station/product
-    // and nothing older than max_age_hours (0 = no age limit).
+    // Keeps the newest max_frames_per_station frames of each tilt of each
+    // station/product and nothing older than max_age_hours (0 = no age limit).
     void request_cleanup(int max_frames_per_station, int max_age_hours);
 
     bool save_frame_bitmask(

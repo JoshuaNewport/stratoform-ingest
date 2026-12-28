@@ -51,16 +51,21 @@ ever walks the daemon's own directory.
 
 ## How long data is kept
 
-The app never reads more than 90 frames of one product (the data server's
-`MAX_INDEX_LIMIT`), and its loops cover hours. So every daemon keeps, per
-station and product, the **newest 90 frames and nothing older than 24 hours**
-(`sci/core/Retention.h`), and deletes the rest from disk and from its
-`index.db`:
+The app never reads more than 90 frames of one product tilt (the data
+server's `MAX_INDEX_LIMIT`), and its loops cover hours. So every daemon keeps,
+per station, product and tilt, the **newest 90 frames and nothing older than
+24 hours** (`sci/core/Retention.h`), and deletes the rest from disk and from
+its `index.db`.
+
+The count is per tilt, not per timestamp folder. A WSR-88D writes every tilt
+of a volume under one timestamp, so the two match there. A TDWR in hazardous
+mode writes each tilt under its own scan time (the lowest tilt every minute),
+so a per-folder count would leave each tilt a fraction of the 90.
 
 | Daemon | Count | Age | Also removed |
 | --- | --- | --- | --- |
 | `stratoform-l2` | `max_frames_per_station` (default 30, at most 90) | `max_frame_age_hours` | empty product and station folders |
-| `stratoform-l3` | `max_frames_per_station` (default 90, at most 90) | `max_frame_age_hours` | frame folders the index no longer lists, e.g. stations no longer monitored |
+| `stratoform-l3` | `max_frames_per_station` per tilt (default 90, at most 90) | `max_frame_age_hours` | frame folders the index no longer lists, e.g. stations no longer monitored |
 | `stratoform-mrms` | `--max-frames` (default 90), fewer for slow products | `--max-age-hours` | frame folders the index no longer lists |
 | `stratoform-models` | HRRR: `--keep-runs` (default 3 runs) plus the newest 00/06/12/18z 48 h run; GFS, RRFS, GEFS: the newest run(s), plus the one before until the newest is complete | - | run folders outside the kept runs, temp files over an hour old |
 | `stratoform-feeds` | one file per layer; GLM one file per UTC hour | boundary cache 31 days, GLM 24 h | files of layers that no longer exist (hourly sweep) |

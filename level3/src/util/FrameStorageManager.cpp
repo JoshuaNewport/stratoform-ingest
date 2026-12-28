@@ -4,6 +4,7 @@
 #include "sci/core/ZlibUtils.h"
 #include "sci/l3/ProductDatabase.h"
 #include "sci/l3/RdaWriter.h"
+#include "sci/l3/RetentionPlan.h"
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -741,100 +742,96 @@ void FrameStorageManager::cleanup_old_frames(int max_frames_per_station, int max
     // filesystem every time.
     std::lock_guard<std::mutex> lock(sqlite_write_mutex_);
 
-    using Group = std::pair<std::string, std::string>;
-    std::map<Group, std::vector<std::string>> timestamps_by_group;
-    std::map<Group, std::map<std::string, int>> row_count_by_ts;
-
+    std::vector<IndexedFrame> indexed;
     {
-        const char* sql = "SELECT station, product_name, timestamp FROM frames ORDER BY station, product_name, timestamp ASC;";
+        const char* sql = "SELECT station, product_name, timestamp, filename FROM frames;";
         sqlite3_stmt* stmt = nullptr;
         if (sqlite3_prepare_v2(cleanup_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
             log_error("Cleanup: failed to prepare query: " + std::string(sqlite3_errmsg(cleanup_db)));
             return;
         }
-        while (sqlite3_step(stmt) == SQLITE_ROW) {
-            std::string station = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-            std::string category = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-            std::string ts = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
-            Group group{station, category};
-            auto& vec = timestamps_by_group[group];
-            if (vec.empty() || vec.back() != ts) vec.push_back(ts);
-            row_count_by_ts[group][ts]++;
-        }
+        auto text = [stmt](int col) {
+            const unsigned char* v = sqlite3_column_text(stmt, col);
+            return v ? std::string(reinterpret_cast<const char*>(v)) : std::string();
+        };
+        while (sqlite3_step(stmt) == SQLITE_ROW) indexed.push_back({text(0), text(1), text(2), text(3)});
         sqlite3_finalize(stmt);
     }
 
-    const char* del_sql = "DELETE FROM frames WHERE station = ? AND product_name = ? AND timestamp = ?;";
-    sqlite3_stmt* del_stmt = nullptr;
-    bool have_delete = sqlite3_prepare_v2(cleanup_db, del_sql, -1, &del_stmt, nullptr) == SQLITE_OK;
+    // Count limit per tilt, then the age limit (see RetentionPlan.h).
+    const RetentionPlan plan = plan_retention(indexed, max_frames_per_station, cutoff);
+    indexed.clear();
+    indexed.shrink_to_fit();
 
-    size_t total_deleted_size = 0;
-    int total_deleted_count = 0;
-
-    for (const auto& [group, timestamps] : timestamps_by_group) {
-        // Timestamps are oldest first: drop the surplus over the count limit,
-        // then anything still older than the cutoff.
-        size_t num_to_delete = timestamps.size() > (size_t)max_frames_per_station
-                                   ? timestamps.size() - max_frames_per_station : 0;
-        while (!cutoff.empty() && num_to_delete < timestamps.size() && timestamps[num_to_delete] < cutoff)
-            ++num_to_delete;
-        if (num_to_delete == 0) continue;
-        log_info("Cleaning up " + std::to_string(num_to_delete) + " timestamps for " + group.first + "/" + group.second);
-
-        for (size_t i = 0; i < num_to_delete; ++i) {
-            const std::string& ts = timestamps[i];
-
-            std::string ts_dir;
-            {
-                std::lock_guard<std::mutex> bpl(base_path_mutex_);
-                ts_dir = base_path_ + "/" + group.first + "/" + group.second + "/" + ts;
-            }
-
-            size_t deleted_size = 0;
-            std::error_code ec;
-            try {
-                if (fs::exists(ts_dir, ec)) {
-                    for (const auto& entry : fs::recursive_directory_iterator(ts_dir, ec)) {
-                        if (entry.is_regular_file(ec)) deleted_size += entry.file_size(ec);
-                    }
-                    fs::remove_all(ts_dir, ec);
-                }
-            } catch (const fs::filesystem_error&) {
-                // Best-effort file removal; keep DB rows consistent regardless.
-            }
-
-            int deleted_count = 0;
-            auto ts_it = row_count_by_ts[group].find(ts);
-            if (ts_it != row_count_by_ts[group].end()) deleted_count = ts_it->second;
-
-            if (have_delete) {
-                sqlite3_reset(del_stmt);
-                sqlite3_clear_bindings(del_stmt);
-                sqlite3_bind_text(del_stmt, 1, group.first.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(del_stmt, 2, group.second.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(del_stmt, 3, ts.c_str(), -1, SQLITE_TRANSIENT);
-
-                int rc = sqlite3_step(del_stmt);
-                if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
-                    log_error("Cleanup: failed to delete frames from database: " + std::string(sqlite3_errmsg(cleanup_db)));
-                }
-            }
-
-            total_deleted_size += deleted_size;
-            total_deleted_count += deleted_count;
-        }
+    std::string base;
+    {
+        std::lock_guard<std::mutex> bpl(base_path_mutex_);
+        base = base_path_;
     }
 
-    if (del_stmt) sqlite3_finalize(del_stmt);
+    const char* del_dir_sql = "DELETE FROM frames WHERE station = ? AND product_name = ? AND timestamp = ?;";
+    const char* del_file_sql =
+        "DELETE FROM frames WHERE station = ? AND product_name = ? AND timestamp = ? AND filename = ?;";
+    sqlite3_stmt* del_dir = nullptr;
+    sqlite3_stmt* del_file = nullptr;
+    const bool have_del_dir = sqlite3_prepare_v2(cleanup_db, del_dir_sql, -1, &del_dir, nullptr) == SQLITE_OK;
+    const bool have_del_file = sqlite3_prepare_v2(cleanup_db, del_file_sql, -1, &del_file, nullptr) == SQLITE_OK;
+
+    auto run_delete = [&](sqlite3_stmt* stmt, const IndexedFrame& f, bool with_file) {
+        sqlite3_reset(stmt);
+        sqlite3_clear_bindings(stmt);
+        sqlite3_bind_text(stmt, 1, f.station.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, f.product.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, f.timestamp.c_str(), -1, SQLITE_TRANSIENT);
+        if (with_file) sqlite3_bind_text(stmt, 4, f.filename.c_str(), -1, SQLITE_TRANSIENT);
+        const int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE && rc != SQLITE_ROW)
+            log_error("Cleanup: failed to delete frames from database: " + std::string(sqlite3_errmsg(cleanup_db)));
+    };
+
+    size_t total_deleted_size = 0;
+    const int total_deleted_count = static_cast<int>(plan.frame_count);
+
+    std::map<std::string, int> dirs_per_group;
+    for (const auto& d : plan.directories) {
+        const std::string ts_dir = base + "/" + d.station + "/" + d.product + "/" + d.timestamp;
+        std::error_code ec;
+        try {
+            if (fs::exists(ts_dir, ec)) {
+                for (const auto& entry : fs::recursive_directory_iterator(ts_dir, ec)) {
+                    if (entry.is_regular_file(ec)) total_deleted_size += entry.file_size(ec);
+                }
+                fs::remove_all(ts_dir, ec);
+            }
+        } catch (const fs::filesystem_error&) {
+            // Best-effort file removal; keep DB rows consistent regardless.
+        }
+        if (have_del_dir) run_delete(del_dir, d, false);
+        ++dirs_per_group[d.station + "/" + d.product];
+    }
+
+    std::map<std::string, int> files_per_group;
+    for (const auto& f : plan.files) {
+        const std::string path = base + "/" + f.station + "/" + f.product + "/" + f.timestamp + "/" + f.filename;
+        std::error_code ec;
+        const auto size = fs::file_size(path, ec);
+        if (!ec) total_deleted_size += size;
+        fs::remove(path, ec);
+        if (have_del_file) run_delete(del_file, f, true);
+        ++files_per_group[f.station + "/" + f.product];
+    }
+
+    for (const auto& [group, n] : dirs_per_group)
+        log_info("Cleaning up " + std::to_string(n) + " timestamps for " + group);
+    for (const auto& [group, n] : files_per_group)
+        log_info("Cleaning up " + std::to_string(n) + " single-tilt frames for " + group);
+
+    if (del_dir) sqlite3_finalize(del_dir);
+    if (del_file) sqlite3_finalize(del_file);
 
     // Frame directories the index no longer knows (crash leftovers, older
     // layouts): <base>/<station>/<product>/<timestamp>, by age only.
     if (!cutoff.empty()) {
-        std::string base;
-        {
-            std::lock_guard<std::mutex> bpl(base_path_mutex_);
-            base = base_path_;
-        }
         const auto swept = sci::core::prune_stamp_dirs(base, cutoff, 3);
         if (swept.dirs > 0) {
             log_info("Cleanup: removed " + std::to_string(swept.dirs) + " unindexed frame directories older than " +

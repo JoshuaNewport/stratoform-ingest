@@ -1,4 +1,5 @@
-// Level III cleanup: count limit, age limit and unindexed frame directories.
+// Level III cleanup: count limit per tilt, age limit and unindexed frame
+// directories.
 #include "sci/l3/FrameStorageManager.h"
 #include "sci/core/Retention.h"
 
@@ -18,6 +19,14 @@ static void frame(sqlite3* db, const fs::path& base, const std::string& st, cons
     std::ofstream(base / st / prod / ts / "0.5.RDA") << "x";
     if (!indexed) return;
     const std::string sql = "INSERT INTO frames VALUES ('" + st + "', 1, '" + prod + "', '" + ts + "', '0.5.RDA');";
+    assert(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+}
+
+static void tilt(sqlite3* db, const fs::path& base, const std::string& st, const std::string& prod,
+                 const std::string& ts, const std::string& file) {
+    fs::create_directories(base / st / prod / ts);
+    std::ofstream(base / st / prod / ts / file) << "x";
+    const std::string sql = "INSERT INTO frames VALUES ('" + st + "', 1, '" + prod + "', '" + ts + "', '" + file + "');";
     assert(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
 }
 
@@ -52,6 +61,21 @@ int main() {
     frame(db, base, "KTLX", "three_hour_rainfall", sci::core::age_cutoff_stamp(30));
     frame(db, base, "KOLD", "reflectivity", sci::core::age_cutoff_stamp(50));
     frame(db, base, "KTLX", "velocity", sci::core::age_cutoff_stamp(40), false);
+
+    // TDWR in hazardous mode: each tilt has its own scan time, so most
+    // directories hold one tilt. Seconds 01..13 of the same recent minute.
+    auto stamp = [&](int s) {
+        std::string ts = recent;
+        ts[13] = static_cast<char>('0' + s / 10);
+        ts[14] = static_cast<char>('0' + s % 10);
+        return ts;
+    };
+    const std::string tdwr = "super_res_reflectivity";
+    for (int s : {1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 13}) tilt(db, base, "TCLT", tdwr, stamp(s), "0.2.RDA");
+    for (int s : {7, 9, 10, 11}) {
+        tilt(db, base, "TCLT", tdwr, stamp(s), "1.0.RDA");
+        tilt(db, base, "TCLT", tdwr, stamp(s), "2.4.RDA");
+    }
     sqlite3_close(db);
 
     {
@@ -62,7 +86,19 @@ int main() {
     assert(rows(db, "product_name = 'reflectivity' AND station = 'KTLX'") == 3);
     assert(rows(db, "product_name = 'three_hour_rainfall'") == 0);
     assert(rows(db, "station = 'KOLD'") == 0);
+    // Three of every tilt stay, not three directories.
+    for (const char* f : {"0.2.RDA", "1.0.RDA", "2.4.RDA"})
+        assert(rows(db, std::string("station = 'TCLT' AND filename = '") + f + "'") == 3);
+    assert(rows(db, "station = 'TCLT' AND timestamp = '" + stamp(9) + "'") == 2);
     sqlite3_close(db);
+    const fs::path tclt = base / "TCLT" / tdwr;
+    int tclt_dirs = 0;
+    for (const auto& e : fs::directory_iterator(tclt)) { (void)e; ++tclt_dirs; }
+    assert(tclt_dirs == 5);   // 09, 10, 11, 12, 13
+    assert(!fs::exists(tclt / stamp(9) / "0.2.RDA"));   // its 0.2 is surplus...
+    assert(fs::exists(tclt / stamp(9) / "1.0.RDA"));    // ...its upper tilts are not
+    assert(fs::exists(tclt / stamp(10) / "0.2.RDA"));
+    assert(!fs::exists(tclt / stamp(7)));                // every tilt in it surplus
     int left = 0;
     for (const auto& e : fs::directory_iterator(base / "KTLX/reflectivity")) { (void)e; ++left; }
     assert(left == 3);
