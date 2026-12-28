@@ -115,7 +115,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_jobs_with_retry_delay_load(self):
         r = daemon.Runner(self.root, 1)
-        self.assertEqual(r.retry.get("power_outages"), 1800)
+        self.assertEqual(r.retry.get("power_outages"), 900)
         self.assertIn("power_outages", [j[0] for j in r.jobs])
 
     def test_job_supplied_stamp(self):

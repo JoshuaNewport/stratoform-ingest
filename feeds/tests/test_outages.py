@@ -210,9 +210,9 @@ class Merge(unittest.TestCase):
 
 
 class Polling(unittest.TestCase):
-    def test_every_30_minutes_and_no_quick_retry(self):
+    def test_every_15_minutes_and_no_quick_retry(self):
         [(fid, interval, _fn, retry)] = o.JOBS
-        self.assertEqual((fid, interval, retry), ("power_outages", 1800, 1800))
+        self.assertEqual((fid, interval, retry), ("power_outages", 900, 900))
 
 
 class Job(JobCase):

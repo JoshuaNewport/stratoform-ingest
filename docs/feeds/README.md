@@ -36,10 +36,10 @@ launcher in `<prefix>/bin`; `deploy/systemd/stratoform-feeds.service` runs it.
 | `swpc_ovation`, `swpc_rtsw`, `swpc_kp` | 5 / 2 / 30 min | NOAA SWPC: OVATION aurora forecast (+ history of every forecast time, last 6 h), real-time solar wind and IMF (last 2 h), planetary Kp forecast (see below). `--only swpc` runs all three |
 | `cwa`, `fire_zones` | daily (file kept 30 days) | NWS AWIPS shapefiles |
 | `verify` | 20 min | Model verification for the app's "model trust": AWC METAR cache (aviationweather.gov, keyless) against the stratoform-models runs on disk (see below) |
-| `power_outages` | 30 min | Customers without power by county from Cal OES, State of Maryland, MEMA and Duke Energy (see below) |
+| `power_outages` | 15 min | Customers without power by county from Cal OES, State of Maryland, MEMA and Duke Energy (see below) |
 
 A failed job keeps its last good output and is retried within two minutes
-(`power_outages` waits its full 30 minutes, see below).
+(`power_outages` waits its full 15 minutes, see below).
 Every `latest/<id>.geojson` carries a top-level `"generated"` (UTC) within its
 last 400 bytes, the time the job last built or confirmed it; the app reads it to
 show each layer's age. A failed job does not touch the file, so `generated`
@@ -172,13 +172,13 @@ same as no outages), `sources` (per source: `ok`, `asOf`, `counties`, `error`,
 - A county is covered by one feature. A source that counts every customer
   (Maryland) replaces partial sources in its counties; partial sources count
   different utilities and add up. No two sources overlap today.
-- Polled once every 30 minutes, and a failed run waits 30 minutes too (no
+- Polled once every 15 minutes, and a failed run waits 15 minutes too (no
   two-minute retry): seven requests per run across the four sources,
   plus the Census file once every 90 days.
 - A source whose data is more than 60 minutes old when the job runs is marked
   `stale` and named in `partial`. The sources refresh every 15-30 minutes, so
   fresh data is at most about 30 minutes old at fetch time; between runs it
-  ages up to 30 minutes more, so the app should judge age from `asOf` and not
+  ages up to 15 minutes more, so the app should judge age from `asOf` and not
   rely on `stale` alone. A
   failed source keeps its last good counties (`cache/outages_<source>.json`)
   with their original `asOf`; one with no earlier data is left out, so its

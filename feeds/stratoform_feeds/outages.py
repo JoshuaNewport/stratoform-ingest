@@ -464,10 +464,10 @@ def build_power_outages(now=None):
     return _partial_out(col)
 
 
-# Every 30 minutes, and a failed run waits as long before trying again: the
+# Every 15 minutes, and a failed run waits as long before trying again: the
 # sources are public services run by states and a utility, and refresh every
 # 15-30 minutes themselves, so polling more often gains little.
-POLL_SECONDS = 1800
+POLL_SECONDS = 900
 
 JOBS = [
     ("power_outages", POLL_SECONDS, build_power_outages, POLL_SECONDS),
