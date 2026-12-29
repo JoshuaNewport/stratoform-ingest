@@ -9,6 +9,7 @@ outputs atomically under the data root, which the data server reads:
     <root>/glm/YYYYMMDD_HH0000.json.gz  GLM lightning, one file per UTC hour, last 24 h
     <root>/swpc/                        NOAA SWPC aurora / Kp / solar wind (swpc.py)
     <root>/verify/                      model verification at METAR sites (verify.py)
+    <root>/places/index.json            place and ZIP index for place search (places.py)
 
 The data root is chosen like the other ingest daemons (docs/PORTS_AND_ENV.md):
 --data-dir, else $SC_DATA_ROOT/feeds, else /srv/stratoform/data/feeds when
@@ -28,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import aviation, boundaries, glm, hazards, swpc, verify, airquality, smoke, outages
+from . import aviation, boundaries, glm, hazards, swpc, verify, airquality, smoke, outages, places
 from .common import iso_now, read_generated, stamp_generated, write_atomic
 
 log = logging.getLogger("feeds")
@@ -96,7 +97,7 @@ class Runner:
         # a failed run (default: the interval, at most RETRY_AFTER). Sources
         # that ask to be polled rarely set it to their interval.
         self.retry = {}
-        for module in (aviation, hazards, glm, boundaries, swpc, verify, smoke, airquality, outages):
+        for module in (aviation, hazards, glm, boundaries, swpc, verify, smoke, airquality, outages, places):
             for fid, interval, fn, *rest in module.JOBS:
                 self.jobs.append([fid, interval, fn, 0.0, False])
                 if rest:
@@ -250,7 +251,7 @@ def main(argv=None):
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     if args.list:
-        for module in (aviation, hazards, glm, boundaries, swpc, verify, smoke, airquality, outages):
+        for module in (aviation, hazards, glm, boundaries, swpc, verify, smoke, airquality, outages, places):
             for fid, interval, _fn, *_retry in module.JOBS:
                 print(f"{fid:20s} every {interval}s")
         return 0
@@ -266,6 +267,7 @@ def main(argv=None):
     swpc.DIR = root / "swpc"
     swpc.DIR.mkdir(parents=True, exist_ok=True)
     verify.DIR = root / "verify"
+    places.DIR = root / "places"
     only = set(args.only.split(",")) if args.only else None
     Runner(root, max(1, args.workers)).loop(only, args.once)
     return 0

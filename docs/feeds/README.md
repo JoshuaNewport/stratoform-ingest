@@ -37,6 +37,7 @@ launcher in `<prefix>/bin`; `deploy/systemd/stratoform-feeds.service` runs it.
 | `cwa`, `fire_zones` | daily (file kept 30 days) | NWS AWIPS shapefiles |
 | `verify` | 20 min | Model verification for the app's "model trust": AWC METAR cache (aviationweather.gov, keyless) against the stratoform-models runs on disk (see below) |
 | `power_outages` | 15 min | Customers without power by county from Cal OES, State of Maryland, MEMA and Duke Energy (see below) |
+| `places` | daily check, rebuilt every 30 days | US Census Bureau Gazetteer places and ZIP codes for place search (see below) |
 
 A failed job keeps its last good output and is retried within two minutes
 (`power_outages` waits its full 15 minutes, see below).
@@ -82,6 +83,7 @@ feeds/
 ├── status.json                      last attempt, success, failure and output stamp per job
 ├── glm/YYYYMMDD_HH0000.json.gz       GLM lightning of one UTC hour, last 24 h
 ├── swpc/                            NOAA SWPC space weather (aurora, Kp, solar wind)
+├── places/index.json                place and ZIP code index for place search
 └── cache/                           converted boundary files, outage counties and last good outage sources
 ```
 
@@ -192,6 +194,33 @@ this was written), FEMA's EAGLE-I service (needs a token), poweroutage.us
 (paid), and aggregates of scraped utility outage maps such as MassOutage
 (most of their utilities grant no reuse). VTOutages (all Vermont utilities)
 waits on its operator and terms.
+
+## Place search (`places`)
+
+`places/index.json` backs the app's place and ZIP code search, served by
+`/api/feeds/places.json?q=&limit=` in the server's `feeds.py`. It is built
+from three keyless US Census Bureau files on `www2.census.gov`: the newest
+Gazetteer places and ZCTA files (this year's, else the year before, else two
+years back) and the 2020 ZCTA-to-place relationship file. The job checks
+daily and rebuilds when the index is 30 days old; it lives outside `cache/`
+so the 31-day cache sweep never removes it.
+
+- Places are incorporated places and census-designated places (CDPs) in the
+  50 states, DC and Puerto Rico; names lose their type suffix ("Boise City
+  city" becomes "Boise City", kind `city`). There is no population figure,
+  so the server ranks matches by incorporated first, then land area.
+- Each place's point is the Census internal point. Where that point is far
+  from the place's land (San Francisco's is on the Farallon Islands), it is
+  moved to the land-weighted centre of the ZIP codes that lie mostly inside
+  the place.
+- ZIP codes are Census ZCTAs (ZIP Code Tabulation Areas), which approximate
+  postal ZIP codes: PO-box-only and single-building ZIP codes have no ZCTA
+  and are not found. A ZCTA is labelled with the place it shares the most
+  land with, else the nearest place within 40 km ("near ..."). If the
+  relationship file cannot be fetched, the job still builds the index with
+  nearest-place labels and reports a warning.
+- The job fails, keeping the old index, when either Gazetteer file is
+  missing or has fewer than 10000 rows.
 
 ## Environment
 
