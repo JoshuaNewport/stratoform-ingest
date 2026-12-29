@@ -32,6 +32,9 @@
 
 namespace sci::l2 {
 
+// Default gzip level of Level II frame files (see set_gzip_level).
+constexpr int kDefaultRdaGzipLevel = 4;
+
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
@@ -176,6 +179,26 @@ public:
         CompressedFrameData& out_data
     ) const;
 
+    /**
+     * @brief Write an encoded RDA payload (encode_rda_payload) as
+     * NAME.RDA, gzipped at gzip_level(), and index it unless told not to.
+     */
+    bool save_encoded_frame(const std::string& station, const std::string& product,
+                            const std::string& timestamp, const std::string& name,
+                            const std::vector<uint8_t>& payload, bool update_index_row = true);
+
+    // Delete NAME.RDA and its index row.
+    bool remove_frame_file(const std::string& station, const std::string& product,
+                           const std::string& timestamp, const std::string& name);
+    bool has_frame_file(const std::string& station, const std::string& product,
+                        const std::string& timestamp, const std::string& name) const;
+
+    // gzip level of written frames (1-9). Readers only gunzip, so any level
+    // gives the same RDA bytes; level 9 costs ~4x the CPU of level 4 for
+    // about 1% smaller files.
+    void set_gzip_level(int level) { gzip_level_.store(level < 1 ? 1 : (level > 9 ? 9 : level)); }
+    int gzip_level() const { return gzip_level_.load(); }
+
     // Index management
     void update_index(const std::string& station, const std::string& product);
     json get_index(const std::string& station, const std::string& product) const;
@@ -220,6 +243,7 @@ private:
     mutable std::mutex stats_mutex_;
     std::atomic<size_t> total_disk_usage_{0};
     std::atomic<int> total_frame_count_{0};
+    std::atomic<int> gzip_level_{kDefaultRdaGzipLevel};
     
     // Async storage
     std::queue<AsyncWriteTask> write_queue_;

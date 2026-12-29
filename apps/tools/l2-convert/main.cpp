@@ -8,6 +8,7 @@
 
 #include "sci/l2/FrameStorageManager.h"
 #include "sci/l2/FrameWriter.h"
+#include "sci/l2/DecompressionUtils.h"
 #include "sci/l2/RadarParser.h"
 
 using namespace sci::l2;
@@ -19,7 +20,9 @@ void usage(const char* argv0) {
               << "  --out DIR          output directory (default: ./data)\n"
               << "  --station ID       station id written to the frames (default: TEST)\n"
               << "  --timestamp T      YYYYMMDD_HHMMSS (default: 20260215_000000)\n"
-              << "  --products a,b,..  moments (default: all six)\n";
+              << "  --products a,b,..  moments (default: all six)\n"
+              << "  --threads N        bzip2 decompression threads (default: 1)\n"
+              << "  --gzip-level N     gzip level of the files, 1-9 (default: 4)\n";
 }
 
 std::vector<std::string> split(const std::string& s) {
@@ -46,6 +49,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> products = {"reflectivity", "velocity", "spectrum_width",
                                          "differential_reflectivity", "correlation_coefficient",
                                          "differential_phase"};
+    int gzip_level = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (i + 1 >= argc) {
@@ -56,6 +60,8 @@ int main(int argc, char** argv) {
         else if (arg == "--station") station = argv[++i];
         else if (arg == "--timestamp") timestamp = argv[++i];
         else if (arg == "--products") products = split(argv[++i]);
+        else if (arg == "--gzip-level") gzip_level = std::stoi(argv[++i]);
+        else if (arg == "--threads") RadarDecompression::set_decompress_threads(static_cast<unsigned>(std::stoi(argv[++i])));
         else {
             usage(argv[0]);
             return 1;
@@ -69,13 +75,14 @@ int main(int argc, char** argv) {
     }
     std::vector<uint8_t> buffer((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 
-    auto frames = parse_nexrad_level2_multi(buffer, station, timestamp, products, nullptr, true);
+    auto frames = parse_nexrad_level2_multi(buffer, station, timestamp, products, nullptr, false);
     if (frames.empty()) {
         std::cerr << "Failed to parse " << filename << std::endl;
         return 1;
     }
 
     FrameStorageManager storage(out_dir);
+    if (gzip_level > 0) storage.set_gzip_level(gzip_level);
     int failures = 0;
     for (const auto& product : products) {
         auto it = frames.find(product);
