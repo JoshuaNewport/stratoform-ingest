@@ -13,10 +13,120 @@
 
 namespace sci::l2 {
 
+void pack_rda_grid(const std::vector<uint16_t>& grid, std::vector<uint8_t>& bitmask_bytes,
+               std::vector<uint8_t>& value_bytes) {
+    const size_t n = grid.size();
+    size_t nonzero = 0;
+    for (size_t c = 0; c < n; ++c) nonzero += grid[c] != 0;
+    bitmask_bytes.assign((n + 7) / 8, 0);
+    value_bytes.resize(nonzero * 2);
+    uint8_t* out = value_bytes.data();
+    const uint16_t* g = grid.data();
+    for (size_t byte = 0; byte < bitmask_bytes.size(); ++byte) {
+        const size_t base = byte * 8;
+        const size_t end = std::min(base + 8, n);
+        uint8_t bits = 0;
+        for (size_t c = base; c < end; ++c) {
+            const uint16_t v = g[c];
+            if (v == 0) continue;
+            bits |= static_cast<uint8_t>(1u << (7 - (c - base)));
+            *out++ = static_cast<uint8_t>(v & 0xFF);
+            *out++ = static_cast<uint8_t>(v >> 8);
+        }
+        bitmask_bytes[byte] = bits;
+    }
+}
+
+namespace {
+
+// The sweep build_rda_grids uses for `tilt` among sweeps [0, sweep_limit).
+int select_sweep_in(const RadarFrame& frame, float tilt, size_t sweep_limit) {
+    // One sweep per tilt. Split cuts and SAILS repeat an elevation; merging
+    // them (the old per-gate max) mixed scan times and biased velocity high.
+    // Use the sweep with the most gates of this moment, earliest on ties so
+    // it matches the volume timestamp.
+    const size_t limit = std::min(sweep_limit, frame.sweeps.size());
+    size_t most_bins = 0;
+    for (size_t si = 0; si < limit; ++si) {
+        const auto& sweep = frame.sweeps[si];
+        if (std::abs(sweep.elevation_deg - tilt) <= kTiltMatchDeg) {
+            most_bins = std::max(most_bins, sweep.bins.size());
+        }
+    }
+    for (size_t si = 0; si < limit && most_bins > 0; ++si) {
+        const auto& sweep = frame.sweeps[si];
+        if (std::abs(sweep.elevation_deg - tilt) <= kTiltMatchDeg &&
+            sweep.bins.size() * 10 >= most_bins * 9) {
+            return static_cast<int>(si);
+        }
+    }
+    return -1;
+}
+
+// The sweep as gridded: dealiased for velocity (from the cache when there).
+const RadarFrame::Sweep* prepared_sweep(const RadarFrame& frame, int index, bool is_velocity,
+                                        DealiasCache* cache, RadarFrame::Sweep& scratch) {
+    const RadarFrame::Sweep* sweep = &frame.sweeps[static_cast<size_t>(index)];
+    if (!is_velocity) return sweep;
+    if (cache) {
+        auto it = cache->find(index);
+        if (it != cache->end()) return &it->second;
+    }
+    scratch = *sweep;
+    dealias_sweep(scratch, frame.gate_spacing_meters, frame.first_gate_meters);
+    if (cache) return &cache->emplace(index, std::move(scratch)).first->second;
+    return &scratch;
+}
+
+// Grid one sweep at its own resolution; also fill its tilt of the volume
+// grid when vol_grid is given.
+uint16_t grid_sweep(const RadarFrame& frame, const RadarFrame::Sweep& sweep, const QuantizationParams& params,
+                    uint16_t vol_num_gates, std::vector<uint16_t>& grid_2d,
+                    std::vector<uint16_t>* vol_grid, size_t tilt_idx, uint16_t vol_num_rays) {
+    const uint16_t num_rays = sweep.ray_count > 400 ? 720 : 360;
+    const float resolution_factor = num_rays == 720 ? 2.0f : 1.0f;
+    grid_2d.assign(static_cast<size_t>(num_rays) * vol_num_gates, 0);
+
+    for (size_t j = 0; j + 2 < sweep.bins.size(); j += 3) {
+        const float azimuth = sweep.bins[j];
+        const float range = sweep.bins[j + 1];
+        const uint16_t val = quantize_value16(sweep.bins[j + 2], params.value_min, params.value_max);
+
+        const long gate_idx = std::lround((range - frame.first_gate_meters) / frame.gate_spacing_meters);
+        if (gate_idx < 0 || gate_idx >= static_cast<long>(vol_num_gates)) continue;
+
+        int ray_idx_2d = static_cast<int>(std::floor(azimuth * resolution_factor + 0.01f)) % num_rays;
+        if (ray_idx_2d < 0) ray_idx_2d += num_rays;
+        grid_2d[static_cast<size_t>(ray_idx_2d) * vol_num_gates + gate_idx] = val;
+
+        if (!vol_grid) continue;
+        // Volume rays are 0.5 degree. Index at the sweep's own resolution
+        // first (as the tilt grid above does): radial azimuths are beam
+        // centres, so a 1-degree radial at about k + 0.5 covers [k, k+1)
+        // and fills volume rays 2k and 2k+1. Indexing the 1-degree
+        // azimuth at 0.5-degree resolution gave 2k+1 and 2k+2 (half a
+        // degree off, and flipping when the centre jittered below k+0.5).
+        const int vol_per_ray = vol_num_rays / num_rays;
+        const size_t tilt_base = tilt_idx * vol_num_rays * vol_num_gates;
+        for (int k = 0; k < vol_per_ray; ++k) {
+            const size_t ray_idx_3d = static_cast<size_t>(ray_idx_2d) * vol_per_ray + k;
+            (*vol_grid)[tilt_base + ray_idx_3d * vol_num_gates + gate_idx] = val;
+        }
+    }
+    return num_rays;
+}
+
+} // namespace
+
+int select_sweep(const RadarFrame& frame, float tilt) {
+    return select_sweep_in(frame, tilt, frame.sweeps.size());
+}
+
 FrameWriteResult build_rda_grids(const RadarFrame& frame, const std::string& product,
                                  bool save_tilts, bool save_volume,
                                  const std::function<bool(const RdaGrid&)>& sink,
-                                 const std::function<bool()>& should_stop) {
+                                 const std::function<bool()>& should_stop,
+                                 const RdaBuildOptions& options) {
     FrameWriteResult result;
     auto is_stopped = [&]() { return should_stop && should_stop(); };
     if (frame.available_tilts.empty()) return result;
@@ -27,9 +137,9 @@ FrameWriteResult build_rda_grids(const RadarFrame& frame, const std::string& pro
     const uint16_t vol_num_rays = 720;
     const uint16_t vol_num_gates = frame.ngates;
     const uint16_t vol_num_tilts = static_cast<uint16_t>(sorted_tilts.size());
-    
+
     if (vol_num_gates == 0 || frame.gate_spacing_meters <= 0) return result;
-    
+
     // Safety: limit allocation size (16-bit grid, 2 bytes per cell)
     size_t total_elements = static_cast<size_t>(vol_num_tilts) * vol_num_rays * vol_num_gates;
     if (total_elements > 100000000) {
@@ -42,94 +152,33 @@ FrameWriteResult build_rda_grids(const RadarFrame& frame, const std::string& pro
     const ValueEncoding encoding{16, params.value_min, params.value_max};
     const bool is_velocity = (product == "velocity");
 
-    std::vector<uint16_t> vol_grid(total_elements, 0);
+    std::vector<uint16_t> vol_grid;
+    if (save_volume) vol_grid.assign(total_elements, 0);
     std::vector<uint16_t> grid_2d;
     std::vector<uint8_t> bitmask_bytes;
     std::vector<uint8_t> value_bytes;
-
-    // Pack non-zero levels: MSB-first presence bitmask plus
-    // little-endian 16-bit values in cell order.
-    auto pack = [&](const std::vector<uint16_t>& grid) {
-        bitmask_bytes.assign((grid.size() + 7) / 8, 0);
-        value_bytes.clear();
-        for (size_t c = 0; c < grid.size(); ++c) {
-            if (grid[c] == 0) continue;
-            bitmask_bytes[c / 8] |= static_cast<uint8_t>(1u << (7 - (c % 8)));
-            value_bytes.push_back(static_cast<uint8_t>(grid[c] & 0xFF));
-            value_bytes.push_back(static_cast<uint8_t>(grid[c] >> 8));
-        }
-    };
+    RadarFrame::Sweep scratch;
 
     for (size_t tilt_idx = 0; tilt_idx < sorted_tilts.size(); ++tilt_idx) {
         if (is_stopped()) break;
         const float tilt = sorted_tilts[tilt_idx];
-
-        // One sweep per tilt. Split cuts and SAILS repeat an
-        // elevation; merging them (the old per-gate max) mixed
-        // scan times and biased velocity high. Use the sweep
-        // with the most gates of this moment, earliest on ties
-        // so it matches the volume timestamp.
-        int best = -1;
-        size_t most_bins = 0;
-        for (const auto& sweep : frame.sweeps) {
-            if (std::abs(sweep.elevation_deg - tilt) <= kTiltMatchDeg) {
-                most_bins = std::max(most_bins, sweep.bins.size());
-            }
-        }
-        for (size_t si = 0; si < frame.sweeps.size() && most_bins > 0; ++si) {
-            const auto& sweep = frame.sweeps[si];
-            if (std::abs(sweep.elevation_deg - tilt) <= kTiltMatchDeg &&
-                sweep.bins.size() * 10 >= most_bins * 9) {
-                best = static_cast<int>(si);
-                break;
-            }
-        }
+        const int best = select_sweep(frame, tilt);
         if (best < 0) continue;
 
-        const RadarFrame::Sweep* sweep = &frame.sweeps[best];
-        RadarFrame::Sweep dealiased;
-        if (is_velocity) {
-            dealiased = *sweep;
-            dealias_sweep(dealiased, frame.gate_spacing_meters, frame.first_gate_meters);
-            sweep = &dealiased;
-        }
+        const bool want_tilt = save_tilts && (!options.want_tilt || options.want_tilt(tilt, best));
+        if (!want_tilt && !save_volume) continue;
 
-        const uint16_t num_rays = sweep->ray_count > 400 ? 720 : 360;
-        const float resolution_factor = num_rays == 720 ? 2.0f : 1.0f;
-        grid_2d.assign(static_cast<size_t>(num_rays) * vol_num_gates, 0);
-
-        for (size_t j = 0; j + 2 < sweep->bins.size(); j += 3) {
-            const float azimuth = sweep->bins[j];
-            const float range = sweep->bins[j + 1];
-            const uint16_t val = quantize_value16(sweep->bins[j + 2], params.value_min, params.value_max);
-
-            const long gate_idx = std::lround((range - frame.first_gate_meters) / frame.gate_spacing_meters);
-            if (gate_idx < 0 || gate_idx >= static_cast<long>(vol_num_gates)) continue;
-
-            int ray_idx_2d = static_cast<int>(std::floor(azimuth * resolution_factor + 0.01f)) % num_rays;
-            if (ray_idx_2d < 0) ray_idx_2d += num_rays;
-            grid_2d[static_cast<size_t>(ray_idx_2d) * vol_num_gates + gate_idx] = val;
-
-            // Volume rays are 0.5 degree. Index at the sweep's own resolution
-            // first (as the tilt grid above does): radial azimuths are beam
-            // centres, so a 1-degree radial at about k + 0.5 covers [k, k+1)
-            // and fills volume rays 2k and 2k+1. Indexing the 1-degree
-            // azimuth at 0.5-degree resolution gave 2k+1 and 2k+2 (half a
-            // degree off, and flipping when the centre jittered below k+0.5).
-            const int vol_per_ray = vol_num_rays / num_rays;
-            const size_t tilt_base = static_cast<size_t>(tilt_idx) * vol_num_rays * vol_num_gates;
-            for (int k = 0; k < vol_per_ray; ++k) {
-                const size_t ray_idx_3d = static_cast<size_t>(ray_idx_2d) * vol_per_ray + k;
-                vol_grid[tilt_base + ray_idx_3d * vol_num_gates + gate_idx] = val;
-            }
-        }
+        const RadarFrame::Sweep* sweep = prepared_sweep(frame, best, is_velocity, options.dealias_cache, scratch);
+        const uint16_t num_rays = grid_sweep(frame, *sweep, params, vol_num_gates, grid_2d,
+                                             save_volume ? &vol_grid : nullptr, tilt_idx, vol_num_rays);
 
         if (is_stopped()) break;
 
-        if (save_tilts) {
-            pack(grid_2d);
+        if (want_tilt) {
+            pack_rda_grid(grid_2d, bitmask_bytes, value_bytes);
             RdaGrid grid;
             grid.tilt = tilt;
+            grid.sweep_index = best;
             grid.num_rays = num_rays;
             grid.num_gates = vol_num_gates;
             grid.gate_spacing = frame.gate_spacing_meters;
@@ -146,7 +195,8 @@ FrameWriteResult build_rda_grids(const RadarFrame& frame, const std::string& pro
     if (is_stopped()) return result;
 
     if (save_volume) {
-        pack(vol_grid);
+        pack_rda_grid(vol_grid, bitmask_bytes, value_bytes);
+        std::vector<uint16_t>().swap(vol_grid);
         if (!value_bytes.empty() && !is_stopped()) {
             RdaGrid grid;
             grid.volume = true;
@@ -163,6 +213,40 @@ FrameWriteResult build_rda_grids(const RadarFrame& frame, const std::string& pro
     }
 
     return result;
+}
+
+bool build_rda_tilt(const RadarFrame& frame, const std::string& product, int sweep_index, float tilt,
+                    const std::function<bool(const RdaGrid&)>& sink, DealiasCache* dealias_cache) {
+    if (sweep_index < 0 || static_cast<size_t>(sweep_index) >= frame.sweeps.size()) return false;
+    const uint16_t vol_num_gates = frame.ngates;
+    if (vol_num_gates == 0 || frame.gate_spacing_meters <= 0) return false;
+    const auto params = get_quant_params(product);
+    RadarFrame::Sweep scratch;
+    const RadarFrame::Sweep* sweep =
+        prepared_sweep(frame, sweep_index, product == "velocity", dealias_cache, scratch);
+    std::vector<uint16_t> grid_2d;
+    const uint16_t num_rays = grid_sweep(frame, *sweep, params, vol_num_gates, grid_2d, nullptr, 0, 720);
+    std::vector<uint8_t> bitmask_bytes;
+    std::vector<uint8_t> value_bytes;
+    pack_rda_grid(grid_2d, bitmask_bytes, value_bytes);
+    RdaGrid grid;
+    grid.tilt = tilt;
+    grid.sweep_index = sweep_index;
+    grid.num_rays = num_rays;
+    grid.num_gates = vol_num_gates;
+    grid.gate_spacing = frame.gate_spacing_meters;
+    grid.first_gate = frame.first_gate_meters;
+    grid.bitmask = &bitmask_bytes;
+    grid.values = &value_bytes;
+    grid.encoding = ValueEncoding{16, params.value_min, params.value_max};
+    return sink(grid);
+}
+
+std::string rda_tilt_name(float tilt) {
+    // Files are named after the published tilt: 0.527 -> "0.5" (0.5.RDA).
+    char text[32];
+    std::snprintf(text, sizeof text, "%.1f", static_cast<double>(tilt));
+    return text;
 }
 
 

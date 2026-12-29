@@ -12,6 +12,7 @@
 #include <csignal>
 #include <unistd.h>
 #include <atomic>
+#include <cstdlib>
 
 #include "sci/l2/BackgroundFrameFetcher.h"
 #include "sci/l2/FrameStorageManager.h"
@@ -48,6 +49,10 @@ int main(int argc, char* argv[]) {
     bool save_individual_tilts = true;
     bool save_volumetric = true;
     std::string cmd_data_dir;
+    std::string cmd_source;
+    int cmd_cpu_threads = -1;
+    int cmd_decompress_threads = -1;
+    int cmd_gzip_level = -1;
     int port = 13480;
     std::string admin_bind = "127.0.0.1";
 
@@ -69,6 +74,14 @@ int main(int argc, char* argv[]) {
             port = std::stoi(argv[++i]);
         } else if (arg == "--admin-bind" && i + 1 < argc) {
             admin_bind = argv[++i];
+        } else if (arg == "--source" && i + 1 < argc) {
+            cmd_source = argv[++i];
+        } else if (arg == "--cpu-threads" && i + 1 < argc) {
+            cmd_cpu_threads = std::stoi(argv[++i]);
+        } else if (arg == "--decompress-threads" && i + 1 < argc) {
+            cmd_decompress_threads = std::stoi(argv[++i]);
+        } else if (arg == "--gzip-level" && i + 1 < argc) {
+            cmd_gzip_level = std::stoi(argv[++i]);
         } else if (arg == "--buffer-count" && i + 1 < argc) {
             cmd_buffer_count = std::stoi(argv[++i]);
         } else if (arg == "--buffer-size" && i + 1 < argc) {
@@ -82,7 +95,12 @@ int main(int argc, char* argv[]) {
                       << "  --catchup        Enables catch-up of historical frames on startup\n"
                       << "  --no-individual-tilts Disable saving individual tilt files\n"
                       << "  --no-volumetric     Disable saving volumetric files\n"
-                      << "  --threads N         Number of worker threads\n"
+                      << "  --source S          chunks (default: real-time chunks bucket, each tilt as\n"
+                      << "                      soon as its sweep is complete) or archive (whole volumes)\n"
+                      << "  --cpu-threads N     Volumes decoded/encoded at once (default: min(4, cores))\n"
+                      << "  --decompress-threads N  bzip2 threads per archive volume (default: 1)\n"
+                      << "  --gzip-level N      gzip level of frame files, 1-9 (default: 4)\n"
+                      << "  --threads N         Archive volumes fetched at once\n"
                       << "  --data-dir PATH     Directory where Level II data will be stored\n"
                       << "                      (default: $SC_DATA_ROOT/l2; without SC_DATA_ROOT,\n"
                       << "                       /srv/stratoform/data if writable, else ~/.local/share/stratoform-ingest)\n"
@@ -157,11 +175,29 @@ int main(int argc, char* argv[]) {
         if (cmd_buffer_size > 0) fetcher_config.buffer_size = static_cast<size_t>(cmd_buffer_size) * 1024 * 1024;
         else if (env_buffer_size) fetcher_config.buffer_size = static_cast<size_t>(std::stoi(env_buffer_size)) * 1024 * 1024;
 
+        auto env_int = [](const char* name, int fallback) {
+            const char* v = std::getenv(name);
+            if (!v || !*v) return fallback;
+            try { return std::stoi(v); } catch (...) { return fallback; }
+        };
+        if (!cmd_source.empty()) fetcher_config.source = cmd_source;
+        else if (const char* v = std::getenv("SC_L2_SOURCE"); v && *v) fetcher_config.source = v;
+        if (fetcher_config.source != "chunks" && fetcher_config.source != "archive") {
+            std::cerr << "❌ Unknown source '" << fetcher_config.source << "' (chunks or archive)" << std::endl;
+            return 1;
+        }
+        fetcher_config.cpu_threads = cmd_cpu_threads > 0 ? cmd_cpu_threads : env_int("SC_L2_CPU_THREADS", 0);
+        fetcher_config.decompress_threads =
+            cmd_decompress_threads > 0 ? cmd_decompress_threads : env_int("SC_L2_DECOMPRESS_THREADS", 1);
+        fetcher_config.gzip_level = cmd_gzip_level > 0 ? cmd_gzip_level : env_int("SC_L2_GZIP_LEVEL", 4);
+
         if (catchup_disabled) {
             fetcher_config.catchup_enabled = false;
         }
 
-        fetcher_config.generate_3d = true; // Always on
+        // The per-gate 3-D point cloud (RadarFrame::volumetric_3d) is not
+        // written anywhere: volumetric.RDA is built from the sweeps.
+        fetcher_config.generate_3d = false;
         fetcher_config.save_individual_tilts = save_individual_tilts;
         fetcher_config.save_volumetric = save_volumetric;
 
@@ -170,7 +206,10 @@ int main(int argc, char* argv[]) {
                   << fetcher_config.buffer_pool_size << " buffers ("
                   << fetcher_config.buffer_size / (1024 * 1024) << "MB each), "
                   << "catchup=" << (fetcher_config.catchup_enabled ? "on" : "off") << ", "
-                  << "volumetric=ALWAYS_ON (save="
+                  << "source=" << fetcher_config.source << ", "
+                  << "cpu_threads=" << (fetcher_config.cpu_threads > 0 ? std::to_string(fetcher_config.cpu_threads) : std::string("auto")) << ", "
+                  << "gzip_level=" << fetcher_config.gzip_level << ", "
+                  << "volumetric (save="
                   << (fetcher_config.save_volumetric ? "on" : "off") << "), "
                   << "individual_tilts=" << (fetcher_config.save_individual_tilts ? "on" : "off") << std::endl;
         fetcher_config.products = {

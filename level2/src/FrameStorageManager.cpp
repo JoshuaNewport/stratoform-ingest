@@ -183,7 +183,7 @@ bool FrameStorageManager::save_frame_bitmask(const std::string& station, const s
     const std::vector<uint8_t> uncompressed = encode_rda_payload(grid, station, product, timestamp, dualpol_meta);
 
     auto compressed = sci::core::ZlibUtils::gzip_compress(uncompressed.data(), uncompressed.size(),
-                                                         sci::core::ZlibUtils::kGzipBestCompression);
+                                                         gzip_level_.load());
     if (compressed.empty()) return false;
     
     std::ostringstream oss;
@@ -212,6 +212,52 @@ bool FrameStorageManager::save_frame_bitmask(const std::string& station, const s
         db_->insert_frame("levelii_frames", station, 0, product, timestamp, oss.str());
     }
     return true;
+}
+
+bool FrameStorageManager::save_encoded_frame(const std::string& station, const std::string& product,
+                                             const std::string& timestamp, const std::string& name,
+                                             const std::vector<uint8_t>& payload, bool update_index_row) {
+    const std::string dir = base_path_ + "/" + station + "/" + product + "/" + timestamp;
+    if (!ensure_directory_exists(dir)) return false;
+    const auto compressed = sci::core::ZlibUtils::gzip_compress(payload.data(), payload.size(), gzip_level_.load());
+    if (compressed.empty()) return false;
+    const std::string filename = name + ".RDA";
+    const std::string file_path = dir + "/" + filename;
+    std::error_code ec;
+    const bool existed = fs::exists(file_path, ec);
+    const size_t old_size = existed ? static_cast<size_t>(fs::file_size(file_path, ec)) : 0;
+    std::string write_error;
+    if (!sci::core::atomic_write_file(file_path, compressed.data(), compressed.size(), &write_error)) {
+        log_error("Failed to write " + file_path + ": " + write_error);
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        if (!existed) total_frame_count_++;
+        total_disk_usage_ += (compressed.size() - old_size);
+    }
+    if (update_index_row) db_->insert_frame("levelii_frames", station, 0, product, timestamp, filename);
+    return true;
+}
+
+bool FrameStorageManager::remove_frame_file(const std::string& station, const std::string& product,
+                                            const std::string& timestamp, const std::string& name) {
+    const std::string filename = name + ".RDA";
+    const std::string file_path = base_path_ + "/" + station + "/" + product + "/" + timestamp + "/" + filename;
+    db_->delete_record("levelii_frames", station, product, timestamp, filename);
+    std::error_code ec;
+    const size_t old_size = fs::exists(file_path, ec) ? static_cast<size_t>(fs::file_size(file_path, ec)) : 0;
+    if (!fs::remove(file_path, ec)) return false;
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    total_frame_count_--;
+    total_disk_usage_ -= std::min<size_t>(old_size, total_disk_usage_.load());
+    return true;
+}
+
+bool FrameStorageManager::has_frame_file(const std::string& station, const std::string& product,
+                                         const std::string& timestamp, const std::string& name) const {
+    std::error_code ec;
+    return fs::exists(base_path_ + "/" + station + "/" + product + "/" + timestamp + "/" + name + ".RDA", ec);
 }
 
 bool FrameStorageManager::load_frame_bitmask(const std::string& station, const std::string& product, const std::string& timestamp, float tilt, CompressedFrameData& out_data) const {
@@ -303,7 +349,7 @@ bool FrameStorageManager::save_volumetric_bitmask(const std::string& station, co
     const std::vector<uint8_t> uncompressed = encode_rda_payload(grid, station, product, timestamp, dualpol_meta);
 
     auto compressed = sci::core::ZlibUtils::gzip_compress(uncompressed.data(), uncompressed.size(),
-                                                         sci::core::ZlibUtils::kGzipBestCompression);
+                                                         gzip_level_.load());
     if (compressed.empty()) return false;
     
     std::string file_path = dir + "/volumetric.RDA";

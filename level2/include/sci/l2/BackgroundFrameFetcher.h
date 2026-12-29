@@ -14,6 +14,8 @@
 #include <memory>
 #include <future>
 #include <queue>
+#include <map>
+#include <chrono>
 #include <nlohmann/json.hpp>
 #include "sci/l2/RadarFrame.h"
 #include "sci/core/Retention.h"
@@ -83,15 +85,76 @@ struct FrameFetcherConfig {
     bool save_individual_tilts = true;    // Whether to save individual tilt files
     bool save_volumetric = true;          // Whether to save volumetric files (if generate_3d is true)
 
+    // Where new volumes come from. "chunks": the real-time bucket
+    // (unidata-nexrad-level2-chunks), each tilt written as soon as its sweep
+    // is complete, with the archive bucket as a backstop for volumes the
+    // chunks could not deliver. "archive": whole volumes from
+    // unidata-nexrad-level2 only (minutes later).
+    std::string source = "chunks";
+    int chunk_poll_seconds = 4;           // listing interval per station in chunks mode
+    int chunk_stall_seconds = 900;        // give up on a volume with no new chunk for this long
+
+    // CPU budget. At most cpu_threads volumes are decoded/encoded at once
+    // (0 = min(4, hardware threads)); network waits do not hold a slot.
+    int cpu_threads = 0;
+    int decompress_threads = 1;           // bzip2 threads per archive volume
+    int gzip_level = 4;                   // frame files (see FrameStorageManager::set_gzip_level)
+
     // Memory and Performance Scaling
-    int fetcher_thread_pool_size = 8;      // Increase to 8 for 150 stations
-    int buffer_pool_size = 64;            // More buffers for parallelism
-    size_t buffer_size = 64 * 1024 * 1024; // 64MB per buffer (for decompressed data)
+    int fetcher_thread_pool_size = 2;     // archive volumes in flight
+    int buffer_pool_size = 4;
+    size_t buffer_size = 16 * 1024 * 1024;
     int max_task_queue_size = 1000;       // Bound task queue to prevent memory spikes
     
     // Discovery performance
-    int discovery_parallelism = 10;        // Scan 10 stations at once
+    int discovery_parallelism = 16;        // S3 listings/downloads at once (network waits, no CPU slot)
     int max_discovery_queue_size = 200;    // Bound discovery queue (number of station batches)
+};
+
+// Counting semaphore for the CPU budget (C++17 has none).
+class CpuSlots {
+public:
+    explicit CpuSlots(int n) : free_(n < 1 ? 1 : n), total_(free_) {}
+    void acquire() {
+        std::unique_lock<std::mutex> lock(m_);
+        cv_.wait(lock, [this] { return free_ > 0; });
+        --free_;
+    }
+    void release() {
+        { std::lock_guard<std::mutex> lock(m_); ++free_; }
+        cv_.notify_one();
+    }
+    int total() const { return total_; }
+    int busy() const { std::lock_guard<std::mutex> lock(m_); return total_ - free_; }
+private:
+    mutable std::mutex m_;
+    std::condition_variable cv_;
+    int free_;
+    int total_;
+};
+
+class StreamingVolume;
+
+// Real-time state of one station in chunks mode.
+struct ChunkStation {
+    std::mutex busy;                      // one poll at a time
+    std::atomic<bool> queued{false};      // a poll is queued or running
+    int volume = -1;                      // volume number in the chunks bucket (1-999)
+    std::string volume_time;              // "YYYYMMDD-HHMMSS" of the volume being read
+    std::string previous_time;            // of the last volume read (older keys are stale)
+    std::string last_key;                 // last chunk read
+    int next_seq = 1;
+    std::unique_ptr<StreamingVolume> stream;
+    std::chrono::steady_clock::time_point last_progress{};
+    std::chrono::steady_clock::time_point gap_since{};
+    // Latency (seconds from volume start to frames on disk), last volume
+    double first_tilt_latency = -1;
+    double volume_latency = -1;
+    double current_first_tilt_latency = -1;
+    uint64_t volumes_done = 0;
+    uint64_t volumes_failed = 0;
+    double cpu_seconds = 0;               // decode + encode + write, last volume
+    double current_cpu_seconds = 0;
 };
 
 class BackgroundFrameFetcher {
@@ -183,6 +246,23 @@ private:
     void save_config_to_disk() const;
     void load_state_from_disk();
     void save_state_to_disk() const;
+
+    // Real-time chunks (ChunkIngest.cpp)
+    std::thread chunk_loop_thread_;
+    std::map<std::string, std::shared_ptr<ChunkStation>> chunk_stations_;
+    mutable std::mutex chunk_stations_mutex_;
+    std::shared_ptr<CpuSlots> cpu_slots_;
+    std::set<std::string> chunk_active_volumes_;  // "STATION/YYYYMMDD_HHMMSS" being streamed
+    mutable std::mutex chunk_active_mutex_;
+    void chunk_loop();
+    void poll_station_chunks(const std::string& station, std::shared_ptr<ChunkStation> st);
+    bool locate_current_volume(const std::string& station, ChunkStation& st);
+    void finish_chunk_volume(const std::string& station, ChunkStation& st, bool ok, const std::string& why);
+    void write_streamed_frames(const std::string& station, ChunkStation& st);
+    bool volume_complete(const std::string& station, const std::string& timestamp,
+                         const FrameFetcherConfig& config) const;
+    bool chunk_volume_active(const std::string& station, const std::string& timestamp) const;
+    json chunk_statistics() const;
 
     // ✅ Core NOAA S3 logic
     void fetch_frame_for_station(const std::string& station);

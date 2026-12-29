@@ -3,6 +3,7 @@
 if(SCI_BUILD_L2)
     add_subdirectory(stratoform-l2)
     add_subdirectory(tools/l2-convert)
+    add_subdirectory(tools/l2-bench)
 endif()
 
 if(SCI_BUILD_L3)

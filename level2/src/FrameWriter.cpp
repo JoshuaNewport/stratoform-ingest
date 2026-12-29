@@ -10,11 +10,11 @@ FrameWriteResult write_rda_frames(FrameStorageManager& storage, const RadarFrame
         if (g.volume) {
             return storage.save_volumetric_bitmask(station, product, timestamp, *g.tilts, g.num_rays, g.num_gates,
                                                    g.gate_spacing, g.first_gate, *g.bitmask, *g.values,
-                                                   frame.dualpol_meta, false, g.encoding);
+                                                   frame.dualpol_meta, true, g.encoding);
         }
         return storage.save_frame_bitmask(station, product, timestamp, g.tilt, g.num_rays, g.num_gates,
                                           g.gate_spacing, g.first_gate, *g.bitmask, *g.values,
-                                          frame.dualpol_meta, false, g.encoding);
+                                          frame.dualpol_meta, true, g.encoding);
     }, should_stop);
 }
 

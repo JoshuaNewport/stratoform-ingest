@@ -14,6 +14,7 @@ add_library(sci_l2 STATIC
     src/DatabaseUtils.cpp
     src/AWSInitializer.cpp
     src/BackgroundFrameFetcher.cpp
+    src/ChunkIngest.cpp
     src/TerminalUI.cpp
     src/admin/AdminAPI.cpp
     src/admin/AdminServer.cpp
