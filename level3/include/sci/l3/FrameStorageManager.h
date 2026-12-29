@@ -39,6 +39,8 @@ struct AsyncWriteTask {
     float qmax = 0.0f;
     std::vector<uint8_t> bitmask;
     std::vector<uint16_t> values;
+    // Optional range-fold mask (RangeFold.h); empty when the frame has none.
+    std::vector<uint8_t> rf_bitmask;
     std::vector<float> elevations;
     uint16_t num_rays;
     uint16_t num_gates;
@@ -95,7 +97,8 @@ public:
         float qmin = 0.0f,
         float qmax = 0.0f,
         sqlite3* db = nullptr,
-        bool native16 = false
+        bool native16 = false,
+        const std::vector<uint8_t>& rf_bitmask = {}
     );
     
     bool save_feature_frame(const FeatureFrame& frame, sqlite3* db = nullptr);

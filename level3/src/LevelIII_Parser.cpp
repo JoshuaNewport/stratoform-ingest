@@ -1,4 +1,5 @@
 #include "sci/l3/LevelIII_Parser.h"
+#include "sci/l3/RangeFold.h"
 #include "sci/l3/PacketHandlers.h"
 #include <fstream>
 #include <sstream>
@@ -725,6 +726,7 @@ RadarFrame Parser::ExtractRadarFrame() const {
     RadarFrame frame;
     frame.station_id = wmo_header_.icao;
     frame.product_code = pdb_.product_code;
+    frame.level1_range_folded = ProductHasRangeFoldLevel(pdb_.product_code);
     frame.timestamp = FormatTimestamp(pdb_.volume_scan_date, pdb_.volume_scan_start_time);
     
     frame.elevation = (int16_t)pdb_.product_dependent_30 * 0.1f;

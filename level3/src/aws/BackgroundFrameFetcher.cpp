@@ -1,4 +1,5 @@
 #include "sci/l3/BackgroundFrameFetcher.h"
+#include "sci/l3/RangeFold.h"
 #include "sci/core/Retention.h"
 #include "sci/core/Env.h"
 #include "sci/core/AtomicFile.h"
@@ -1403,6 +1404,9 @@ bool BackgroundFrameFetcher::fetch_and_process(const DiscoveryItem& item) {
                     task.bitmask[i >> 3] |= bit_table[i & 7];
                     task.values.push_back(frame.data[i]);
                 }
+            }
+            if (frame.level1_range_folded) {
+                task.rf_bitmask = BuildRangeFoldMask(frame.data, total_bins);
             }
             
             // Capture timestamp and station BEFORE moving task

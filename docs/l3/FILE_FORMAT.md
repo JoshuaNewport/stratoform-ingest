@@ -35,6 +35,7 @@ The metadata block contains essential information about the radar frame or sweep
 - `qmin`: Minimum physical value mapped to quantized level 0.
 - `qmax`: Maximum physical value mapped to quantized level 255 (or 65535 for 16-bit).
 - `tilts`: (Optional) Array of tilt angles if the file contains a full volume.
+- `rf`: (Optional) Length in bytes of the range-fold mask (section 4). Present only when the frame has range-folded bins.
 
 ### 2. Bitmask
 
@@ -43,7 +44,7 @@ The bitmask is a packed array of bits.
 - **Total bytes (B)**: `ceil((ray_count * gate_count) / 8)`
 - **Mapping**: Bit at index `i = (ray_idx * gate_count) + gate_idx` corresponds to the data point at `[ray_idx, gate_idx]`.
 - **Bit Order**: Within a byte, bits are stored from Most Significant Bit (MSB) to Least Significant Bit (LSB). The bit at index 0 is `(byte[0] >> 7) & 1`.
-- **Valid bits**: A bit is set only for valid data points (NEXRAD levels 2-255). Levels 0 (below SNR threshold) and 1 (range folded) are flags, not physical data, and are never stored.
+- **Valid bits**: A bit is set only for valid data points (NEXRAD levels 2-255). Levels 0 (below SNR threshold) and 1 (range folded) are flags, not physical data, and are never stored here. Range-folded bins are recorded in the range-fold mask (section 4).
 
 ### 3. Quantized Values
 
@@ -64,6 +65,13 @@ Only the data points marked as `1` in the bitmask are stored in this array.
   - **Differential Phase**: `min = 0.0, max = 360.0`
   - **Correlation Coefficient**: `min = 0.0, max = 1.1`
   - **Dequantized Value**: `min + (uint8_val / 255.0) * (max - min)`
+
+### 4. Range-fold mask (optional)
+
+For products whose data level 1 means "range folded" (digital velocity 99/154, spectrum width 155, TDWR velocity 182, and dual-pol 159/161/163; see `level3/include/sci/l3/RangeFold.h`), a frame with at least one range-folded bin carries a second bitmask right after the quantized values.
+- **Size**: the metadata key `rf` gives its length in bytes; it equals the main bitmask size B.
+- **Layout**: same bit order and bin mapping as the main bitmask. A set bit means the bin was range folded: the radar saw an echo there but could not place it in range, so no value exists. It is not clear air.
+- Frames without range-folded bins have neither the key nor the mask and are byte-identical to frames written before this section existed. Readers that ignore `rf` simply stop after the quantized values.
 
 ## Accessing Data
 

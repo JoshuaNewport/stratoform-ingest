@@ -231,6 +231,10 @@ struct RadarFrame {
     // True when the parser filled data with native 16-bit levels (DPR, DVL):
     // writers must store them as-is, never widen them from 8 bits.
     bool native16 = false;
+    // True when data level 1 means "range folded" for this product (set by the
+    // Level III parser, see RangeFold.h). Writers then record level-1 bins in
+    // the optional range-fold mask. Always false for MRMS and model frames.
+    bool level1_range_folded = false;
     std::vector<uint16_t> data;
 };
 

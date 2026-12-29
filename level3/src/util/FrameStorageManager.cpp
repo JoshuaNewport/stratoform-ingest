@@ -280,7 +280,7 @@ void FrameStorageManager::process_write_task(const AsyncWriteTask& task, sqlite3
                 save_frame_bitmask(task.station, task.product_code, task.product_name, task.timestamp, task.elevation,
                                   task.num_rays, task.num_gates, task.gate_spacing, task.first_gate,
                                   task.bitmask, task.values, task.storage_bits, true, task.qmin, task.qmax, db,
-                                  task.native16);
+                                  task.native16, task.rf_bitmask);
                 break;
             case AsyncWriteTask::VOLUMETRIC_BITMASK:
                 save_volumetric_bitmask(task.station, task.product_code, task.product_name, task.timestamp,
@@ -319,7 +319,7 @@ std::string FrameStorageManager::get_frame_path(const std::string& station, int1
     return oss.str();
 }
 
-bool FrameStorageManager::save_frame_bitmask(const std::string& station, int16_t product_code, const std::string& product_name, const std::string& timestamp, float elevation, uint16_t num_rays, uint16_t num_gates, float gate_spacing, float first_gate, const std::vector<uint8_t>& bitmask, const std::vector<uint16_t>& values, uint8_t storage_bits, bool auto_update_index, float qmin, float qmax, sqlite3* db, bool native16) {
+bool FrameStorageManager::save_frame_bitmask(const std::string& station, int16_t product_code, const std::string& product_name, const std::string& timestamp, float elevation, uint16_t num_rays, uint16_t num_gates, float gate_spacing, float first_gate, const std::vector<uint8_t>& bitmask, const std::vector<uint16_t>& values, uint8_t storage_bits, bool auto_update_index, float qmin, float qmax, sqlite3* db, bool native16, const std::vector<uint8_t>& rf_bitmask) {
     // VIL/DVL are composite products with no native tilt. Normalize here as a
     // defensive backstop so all writers produce 0.0.RDA with e=0.0.
     if (IsVilProductCode(product_code)) {
@@ -348,6 +348,10 @@ bool FrameStorageManager::save_frame_bitmask(const std::string& station, int16_t
         {"f", "b"}, {"b", (int)storage_bits}, {"r", num_rays}, {"g", num_gates}, {"gs", gate_spacing},
         {"fg", first_gate}, {"v", values.size()}, {"qmin", qmin}, {"qmax", qmax}
     };
+    // Optional range-fold mask (RangeFold.h). It must match the main bitmask
+    // in size; anything else is dropped rather than written malformed.
+    const bool write_rf = !rf_bitmask.empty() && rf_bitmask.size() == bitmask.size();
+    if (write_rf) metadata["rf"] = rf_bitmask.size();
 
     std::string metadata_str = metadata.dump();
     uint32_t metadata_size = (uint32_t)metadata_str.size();
@@ -374,6 +378,8 @@ bool FrameStorageManager::save_frame_bitmask(const std::string& station, int16_t
         for (auto v : values) values8.push_back(static_cast<uint8_t>(v));
         uncompressed.insert(uncompressed.end(), values8.begin(), values8.end());
     }
+
+    if (write_rf) uncompressed.insert(uncompressed.end(), rf_bitmask.begin(), rf_bitmask.end());
 
     auto compressed = sci::core::ZlibUtils::gzip_compress(uncompressed.data(), uncompressed.size());
     if (compressed.empty()) return false;

@@ -17,8 +17,10 @@ public:
     static bool WriteFeature(const std::string& filename, const FeatureFrame& frame);
 
 private:
+    // rf_bytes > 0 adds the "rf" key (length of the range-fold mask).
     static std::string CreateMetadataJson(const RadarFrame& frame, uint32_t valid_count,
-                                          const std::string& product = std::string());
+                                          const std::string& product = std::string(),
+                                          uint32_t rf_bytes = 0);
     static std::string CreateMetadataJson(const ModelFrame& frame, uint32_t valid_count);
 };
 
