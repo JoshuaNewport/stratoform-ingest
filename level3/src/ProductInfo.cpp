@@ -17,6 +17,7 @@ const char* GetProductStorageCategory(int16_t code) {
 
 bool IsFeatureProduct(int16_t code) {
     switch (code) {
+        case kVadWindProfileCode: // VWP - VAD Wind Profile (NVW)
         case 58: // STI - Storm Tracking Information
         case 59: // HI - Hail Index
         case 61: // TVS - Tornado Vortex Signature

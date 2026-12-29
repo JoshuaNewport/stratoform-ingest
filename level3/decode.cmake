@@ -22,6 +22,7 @@ add_library(sci_l3_decode STATIC
     ${_sci_l3_dir}/src/ProductDatabase.cpp
     ${_sci_l3_dir}/src/RdaWriter.cpp
     ${_sci_l3_dir}/src/FrameEncoder.cpp
+    ${_sci_l3_dir}/src/VadTable.cpp
 )
 add_library(sci::l3_decode ALIAS sci_l3_decode)
 target_compile_features(sci_l3_decode PUBLIC cxx_std_17)

@@ -914,12 +914,18 @@ FeatureFrame Parser::ExtractFeatureFrame() const {
     frame.latitude = pdb_.latitude;
     frame.longitude = pdb_.longitude;
 
-    for (const auto& layer : symbology_.layers) {
-        ParseFeaturePackets(layer.data, frame.features, 0);
+    // The VAD Wind Profile's symbology is the time-height chart drawn in
+    // screen coordinates, not features on the map: only its table is kept.
+    const bool vad_profile = pdb_.product_code == kVadWindProfileCode;
+    if (!vad_profile) {
+        for (const auto& layer : symbology_.layers) {
+            ParseFeaturePackets(layer.data, frame.features, 0);
+        }
     }
 
     AddTextLines(graphic_block_, frame.text_lines);
     AddTextLines(tabular_block_, frame.text_lines);
+    if (vad_profile) frame.vad = ParseVadTable(frame.text_lines);
     return frame;
 }
 

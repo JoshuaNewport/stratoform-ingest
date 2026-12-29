@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <string>
+
+#include "sci/l3/VadTable.h"
 #include <utility>
 #include <vector>
 #include <chrono>
@@ -262,6 +264,8 @@ struct FeatureFrame {
     float longitude = 0.0f;
     std::vector<FeatureItem> features;
     std::vector<std::string> text_lines;
+    // VAD Wind Profile (product 48) rows; empty for every other product.
+    std::vector<VadLevel> vad;
 };
 
 struct ModelFrame {
@@ -293,6 +297,9 @@ struct ModelFrame {
 const char* GetProductName(int16_t code);
 const char* GetProductCategory(int16_t code);
 const char* GetProductStorageCategory(int16_t code);
+
+// Product code of the VAD Wind Profile (AWIPS NVW).
+constexpr int16_t kVadWindProfileCode = 48;
 
 // True for Level III products whose output is symbology/text rather than a
 // radial or raster data grid. These need the FeatureFrame parsing/storage path.
