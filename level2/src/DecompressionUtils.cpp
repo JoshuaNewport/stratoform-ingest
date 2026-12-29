@@ -5,6 +5,7 @@
 
 #include "sci/l2/DecompressionUtils.h"
 #include <bzlib.h>
+#include <zlib.h>
 #include <iostream>
 #include <cstring>
 #include <limits>
@@ -242,11 +243,51 @@ bool decompress_ldm(const std::vector<uint8_t>& data,
 // ============================================================================
 // Auto-detect and decompress NEXRAD data
 // ============================================================================
+namespace {
+
+// Whole-file gzip, as the archive bucket stores older volumes (*.gz).
+// Capped: a real volume inflates to well under 1 GB.
+bool gunzip(const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
+    constexpr size_t kMaxOut = size_t(1) << 30;
+    z_stream zs{};
+    if (inflateInit2(&zs, 15 + 32) != Z_OK) return false;
+    out.clear();
+    out.resize(std::max<size_t>(in.size() * 4, 1 << 20));
+    zs.next_in = const_cast<Bytef*>(in.data());
+    zs.avail_in = static_cast<uInt>(in.size());
+    int rc = Z_OK;
+    while (rc == Z_OK) {
+        if (zs.total_out == out.size()) {
+            if (out.size() >= kMaxOut) break;
+            out.resize(std::min(out.size() * 2, kMaxOut));
+        }
+        zs.next_out = out.data() + zs.total_out;
+        zs.avail_out = static_cast<uInt>(out.size() - zs.total_out);
+        rc = inflate(&zs, Z_NO_FLUSH);
+    }
+    out.resize(zs.total_out);
+    inflateEnd(&zs);
+    return rc == Z_STREAM_END;
+}
+
+bool is_archive2_header(const std::vector<uint8_t>& data) {
+    return data.size() >= VOLUME_HEADER_SIZE &&
+           (std::memcmp(data.data(), "ARCHIVE2", 8) == 0 || std::memcmp(data.data(), "AR2V", 4) == 0);
+}
+
+}  // namespace
+
 bool auto_decompress(const std::vector<uint8_t>& data, 
                      std::vector<uint8_t>& decompressed) {
     if (data.empty()) {
         decompressed.clear();
         return false;
+    }
+
+    if (data.size() > 2 && data[0] == 0x1f && data[1] == 0x8b) {
+        std::vector<uint8_t> inflated;
+        if (!gunzip(data, inflated) || inflated.empty()) return false;
+        return auto_decompress(inflated, decompressed);
     }
     
     // Check if data is bzip2 compressed (starts with "BZ")
@@ -268,7 +309,21 @@ bool auto_decompress(const std::vector<uint8_t>& data,
             }
             
             // Try treating as raw bzip2 even if not starting with BZ or after VolumeHeader
-            return decompress_bz2(data, decompressed);
+            if (decompress_bz2(data, decompressed)) return true;
+
+            // Older volumes (before about 2008, and the gzipped files in the
+            // archive) hold uncompressed records after the volume header.
+            // A volume whose first record is bzip2 ("BZh" after the 4-byte
+            // control word) is compressed and failed above: never pass it on
+            // as raw bytes.
+            const bool first_record_bzip2 =
+                data.size() >= VOLUME_HEADER_SIZE + CONTROL_WORD_SIZE + 3 &&
+                std::memcmp(data.data() + VOLUME_HEADER_SIZE + CONTROL_WORD_SIZE, "BZh", 3) == 0;
+            if (is_archive2_header(data) && !first_record_bzip2) {
+                decompressed = data;
+                return true;
+            }
+            return false;
         }
         return true;
     }

@@ -49,13 +49,12 @@ behaviour or interface:
 ## Build and layout
 
 - Level III parsing and RDA encoding are now `sci_l3_decode`
-  (`level3/decode.cmake`). `sci_l3` still bundles the SQS client with the RDA
+  (`level3/decode.cmake`), and Level II's are `sci_l2_decode`
+  (`level2/decode.cmake`). `sci_l3` still bundles the SQS client with the RDA
   reader and the model writer; those could move out the same way.
 - MRMS still uses curl for METARs and the NCEP/NOMADS fallbacks (the HRRR
   surface fields now come from `noaa-hrrr-bdp-pds` by `.idx` byte range,
   with NOMADS `filter_hrrr_sub` only as the fallback).
-- `stratoform-l3` renders its terminal UI every 500 ms even when stdout is
-  not a terminal (journald); Level II already checks `isatty`.
 - `stratoform-l3`'s `main.cpp` defines its signal handler inside
   `sci::l3`; move app-local helpers into an anonymous namespace.
 - Pre-existing warnings: ignored `system()` results in Level II

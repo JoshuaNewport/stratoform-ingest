@@ -33,7 +33,11 @@ stratoform-ingest/
 │                                                    AtomicFile, WebServer, DataRoot, Env
 ├── aws/                  libsci_aws    (sci::aws)   SDK lifetime, anonymous S3 clients,
 │                                                    paged listings, object/byte-range reads
-├── level2/               libsci_l2     (sci::l2)    Level II parser, volumes, storage, S3 fetcher
+├── level2/               libsci_l2     (sci::l2)    Level II storage, S3 fetcher, admin API
+│                         libsci_l2_decode (sci::l2_decode) Level II parser (Message 1 and 31;
+│                                                    bzip2, gzip and uncompressed volumes),
+│                                                    dealiasing, RDA encoding (FrameEncoder.h);
+│                                                    zlib/bzip2/json only, via level2/decode.cmake
 ├── level3/               libsci_l3     (sci::l3)    Level III RDA reading, storage, S3/SQS fetcher
 │                         libsci_l3_decode (sci::l3_decode) Level III parser + RDA encoding
 │                                                    (FrameEncoder.h); zlib/bzip2/json only, built

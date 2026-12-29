@@ -249,91 +249,91 @@ public:
                 offset = msg_header_offset + (2432 - 12);
             }
             
-            if (effective_type == 1) { // Legacy Digital Radar Data (Reflectivity)
-                if (payload_size < 32) { message_count++; continue; }
-                float azimuth = static_cast<float>(read_be<uint16_t>(payload_ptr + 8)) * (360.0f / 65536.0f);
-                float elevation = static_cast<float>(read_be<uint16_t>(payload_ptr + 16)) * (360.0f / 65536.0f);
+            if (effective_type == 1) { // Legacy Digital Radar Data (before Build 10, 2008)
+                // ICD 2620002 Table III: a fixed 100-byte data header, then
+                // 8-bit moments at byte offsets from the start of that header.
+                if (payload_size < 100) { message_count++; continue; }
+                const float azimuth = static_cast<float>(read_be<uint16_t>(payload_ptr + 8)) * (180.0f / 32768.0f);
+                const uint16_t radial_status = read_be<uint16_t>(payload_ptr + 12);
+                const float elevation = static_cast<float>(read_be<uint16_t>(payload_ptr + 14)) * (180.0f / 32768.0f);
+                const uint16_t elev_num = read_be<uint16_t>(payload_ptr + 16);
                 if (azimuth < -0.1f || azimuth > 360.1f || elevation < -5.0f || elevation > 90.0f) { message_count++; continue; }
-                
-                if (elevation < min_elevation) min_elevation = elevation;
-                uint8_t radial_status = payload_ptr[1];
-                bool is_new_sweep = (radial_status == nexrad::STATUS_START_ELEVATION || 
-                                     radial_status == nexrad::STATUS_START_VOLUME ||
-                                     radial_status == nexrad::STATUS_START_ELEVATION_SEGMENTED ||
-                                     current_sweep_idx == -1);
 
+                const bool is_new_sweep = (radial_status == nexrad::STATUS_START_ELEVATION ||
+                                           radial_status == nexrad::STATUS_START_VOLUME ||
+                                           (elev_num != current_elev_num && current_sweep_idx >= 0) ||
+                                           current_sweep_idx == -1);
                 if (is_new_sweep) {
                     current_sweep_idx++;
                     current_sweep_elevation = elevation;
-                    current_elev_num = 0xFF;
+                    current_elev_num = static_cast<uint8_t>(elev_num);
                     for (auto& pair : frames) {
                         RadarFrame::Sweep sweep;
                         sweep.index = current_sweep_idx;
                         sweep.elevation_deg = elevation;
-                        sweep.elevation_num = 0xFF;
-                        // Reserve reasonable initial capacity to reduce reallocations
-                        // Typical high-res sweep has ~720 radials * 1800 gates / 1 (DOWNSAMPLE)
-                        // but many gates are empty. 500k floats is ~2MB.
-                        sweep.bins.reserve(100000); 
-                    pair.second->sweeps.push_back(std::move(sweep));
+                        sweep.elevation_num = static_cast<uint8_t>(elev_num);
+                        pair.second->sweeps.push_back(std::move(sweep));
+                    }
                 }
-            }
-
-            if (current_sweep_idx >= 0) {
+                if (elevation < min_elevation) min_elevation = elevation;
                 if (sweep_elevations.size() <= static_cast<size_t>(current_sweep_idx)) sweep_elevations.resize(current_sweep_idx + 1);
                 sweep_elevations[current_sweep_idx].push_back(elevation);
-                int active_key = RadarFrame::get_tilt_key(current_sweep_elevation);
+                const int active_key = RadarFrame::get_tilt_key(current_sweep_elevation);
                 (*elevation_ray_counts)[active_key]++;
-                
+
+                const float unambiguous_m = static_cast<float>(read_be<uint16_t>(payload_ptr + 6)) * 100.0f;
+                const float sur_first = static_cast<float>(read_be<int16_t>(payload_ptr + 18));
+                const float dop_first = static_cast<float>(read_be<int16_t>(payload_ptr + 20));
+                const float sur_step = static_cast<float>(read_be<uint16_t>(payload_ptr + 22));
+                const float dop_step = static_cast<float>(read_be<uint16_t>(payload_ptr + 24));
+                const uint16_t sur_n = read_be<uint16_t>(payload_ptr + 26);
+                const uint16_t dop_n = read_be<uint16_t>(payload_ptr + 28);
+                const uint16_t ref_ptr = read_be<uint16_t>(payload_ptr + 36);
+                const uint16_t vel_ptr = read_be<uint16_t>(payload_ptr + 38);
+                const uint16_t sw_ptr = read_be<uint16_t>(payload_ptr + 40);
+                const uint16_t vel_res = read_be<uint16_t>(payload_ptr + 42);  // 2: 0.5 m/s, 4: 1 m/s
+                const float nyquist = static_cast<float>(read_be<uint16_t>(payload_ptr + 60)) * 0.01f;
+
                 for (auto& pair : frames) {
                     auto& frame = *pair.second;
-                    if (static_cast<size_t>(current_sweep_idx) >= frame.sweeps.size()) {
-                        if (VERBOSE_LOGGING) std::cerr << "⚠️  Sweep index " << current_sweep_idx << " out of bounds for frame (size: " << frame.sweeps.size() << ")" << std::endl;
-                        continue;
-                    }
-                    frame.sweeps[current_sweep_idx].ray_count++;
-                    
-                    if (product_to_moment[pair.first] == 1 && payload_size >= 46) {
-                        uint16_t unam_rng_raw = read_be<uint16_t>(payload_ptr + 26);
-                        if (unam_rng_raw > 0) {
-                            frame.unambiguous_range_meters = static_cast<float>(unam_rng_raw) * 100.0f;
-                            frame.max_range_meters = std::max(frame.max_range_meters, frame.unambiguous_range_meters);
-                        }
-                        uint16_t nyquist_raw = read_be<uint16_t>(payload_ptr + 28);
-                        if (nyquist_raw > 0) {
-                            float nyquist = static_cast<float>(nyquist_raw) * 0.1f;
-                            frame.nyquist_velocity[active_key] = nyquist;
-                            frame.sweeps[current_sweep_idx].nyquist_velocity = nyquist;
-                        }
+                    if (static_cast<size_t>(current_sweep_idx) >= frame.sweeps.size()) continue;
+                    auto& sweep = frame.sweeps[current_sweep_idx];
+                    sweep.ray_count++;
 
-                        uint16_t num_gates = read_be<uint16_t>(payload_ptr + 24);
-                        float first_gate_m = static_cast<float>(read_be<uint16_t>(payload_ptr + 20));
-                        float gate_size_m = static_cast<float>(read_be<uint16_t>(payload_ptr + 22));
-                        
-                        if (num_gates > 0 && payload_size >= static_cast<size_t>(46 + num_gates)) {
-                            const uint8_t* gate_data = payload_ptr + 46;
-                            if (frame.ngates == 0 && num_gates > 10) {
-                                frame.ngates = (num_gates + DOWNSAMPLE_GATES - 1) / DOWNSAMPLE_GATES;
-                                frame.gate_spacing_meters = gate_size_m * DOWNSAMPLE_GATES;
-                                frame.range_spacing_meters = gate_size_m * DOWNSAMPLE_GATES;
-                                frame.first_gate_meters = first_gate_m;
-                            }
-                            if (frame.sweeps[current_sweep_idx].bins.empty()) {
-                                frame.sweeps[current_sweep_idx].bins.reserve(num_gates * 3);
-                            }
-                                for (uint16_t g = 0; g < num_gates; g += DOWNSAMPLE_GATES) {
-                                    uint8_t raw_value = gate_data[g];
-                                    if (raw_value <= 1) continue;
-                                    float value = (static_cast<float>(raw_value) - 66.0f) * 0.5f;
-                                    if (value < -32.0f) continue;
-                                    value = quantize_value_internal(value, QUANTIZE_VALUES_DEFAULT);
-                                    float range_m = first_gate_m + static_cast<float>(g) * gate_size_m;
-                                    frame.sweeps[current_sweep_idx].bins.push_back(azimuth);
-                                    frame.sweeps[current_sweep_idx].bins.push_back(range_m);
-                                    frame.sweeps[current_sweep_idx].bins.push_back(value);
-                                }
-                            }
-                        }
+                    const uint8_t tm = product_to_moment[pair.first];
+                    uint16_t ptr = 0, n = 0;
+                    float first = 0.0f, step = 0.0f, scale = 0.5f, base = 129.0f;
+                    if (tm == 1) { ptr = ref_ptr; n = sur_n; first = sur_first; step = sur_step; base = 66.0f; }
+                    else if (tm == 2) { ptr = vel_ptr; n = dop_n; first = dop_first; step = dop_step; if (vel_res == 4) scale = 1.0f; }
+                    else if (tm == 3) { ptr = sw_ptr; n = dop_n; first = dop_first; step = dop_step; }
+                    if (ptr == 0 || n == 0 || step <= 0.0f || static_cast<size_t>(ptr) + n > payload_size) continue;
+
+                    if (unambiguous_m > 0) {
+                        frame.unambiguous_range_meters = unambiguous_m;
+                        frame.max_range_meters = std::max(frame.max_range_meters, unambiguous_m);
+                    }
+                    if ((tm == 2 || tm == 3) && nyquist > 0) {
+                        frame.nyquist_velocity[active_key] = nyquist;
+                        sweep.nyquist_velocity = nyquist;
+                    }
+                    if (frame.ngates == 0 && n > 10) {
+                        frame.ngates = (n + DOWNSAMPLE_GATES - 1) / DOWNSAMPLE_GATES;
+                        frame.gate_spacing_meters = step * DOWNSAMPLE_GATES;
+                        frame.range_spacing_meters = step * DOWNSAMPLE_GATES;
+                        frame.first_gate_meters = first;
+                    }
+                    if (sweep.bins.empty()) sweep.bins.reserve(static_cast<size_t>(n) * 3);
+
+                    const uint8_t* gate_data = payload_ptr + ptr;
+                    for (uint16_t g = 0; g < n; g += DOWNSAMPLE_GATES) {
+                        const uint8_t raw = gate_data[g];
+                        if (raw <= 1) continue;  // 0: below threshold, 1: range folded
+                        float value = (static_cast<float>(raw) - base) * scale;
+                        if (tm == 1 && value < -32.0f) continue;
+                        value = quantize_value_internal(value, QUANTIZE_VALUES_DEFAULT);
+                        sweep.bins.push_back(azimuth);
+                        sweep.bins.push_back(first + static_cast<float>(g) * step);
+                        sweep.bins.push_back(value);
                     }
                 }
                 radial_count++;

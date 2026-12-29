@@ -171,37 +171,17 @@ bool FrameStorageManager::save_frame_bitmask(const std::string& station, const s
     std::string dir = base_path_ + "/" + station + "/" + product + "/" + timestamp;
     if (!ensure_directory_exists(dir)) return false;
     
-    json metadata = {
-        {"s", station}, {"p", product}, {"t", timestamp}, {"e", tilt},
-        {"f", "b"}, {"r", num_rays}, {"g", num_gates}, {"gs", gate_spacing},
-        {"fg", first_gate}, {"v", values.size()}
-    };
+    RdaGrid grid;
+    grid.tilt = tilt;
+    grid.num_rays = num_rays;
+    grid.num_gates = num_gates;
+    grid.gate_spacing = gate_spacing;
+    grid.first_gate = first_gate;
+    grid.bitmask = &bitmask;
+    grid.values = &values;
+    grid.encoding = encoding;
+    const std::vector<uint8_t> uncompressed = encode_rda_payload(grid, station, product, timestamp, dualpol_meta);
 
-    const size_t value_bytes = encoding.bits == 16 ? 2 : 1;
-    metadata["v"] = values.size() / value_bytes;
-    if (encoding.bits == 16) metadata["b"] = 16;
-    if (encoding.has_range()) {
-        metadata["qmin"] = encoding.qmin;
-        metadata["qmax"] = encoding.qmax;
-    }
-
-    if (dualpol_meta.sys_diff_refl != 0.0f || dualpol_meta.sys_diff_phase != 0.0f) {
-        metadata["dualpol"] = {
-            {"sys_diff_refl", dualpol_meta.sys_diff_refl},
-            {"sys_diff_phase", dualpol_meta.sys_diff_phase}
-        };
-    }
-    
-    std::string metadata_str = metadata.dump();
-    uint32_t metadata_size = metadata_str.size();
-    
-    std::vector<uint8_t> uncompressed;
-    uncompressed.reserve(4 + metadata_size + bitmask.size() + values.size());
-    uncompressed.insert(uncompressed.end(), reinterpret_cast<uint8_t*>(&metadata_size), reinterpret_cast<uint8_t*>(&metadata_size) + 4);
-    uncompressed.insert(uncompressed.end(), metadata_str.begin(), metadata_str.end());
-    uncompressed.insert(uncompressed.end(), bitmask.begin(), bitmask.end());
-    uncompressed.insert(uncompressed.end(), values.begin(), values.end());
-    
     auto compressed = sci::core::ZlibUtils::gzip_compress(uncompressed.data(), uncompressed.size(),
                                                          sci::core::ZlibUtils::kGzipBestCompression);
     if (compressed.empty()) return false;
@@ -310,37 +290,18 @@ bool FrameStorageManager::save_volumetric_bitmask(const std::string& station, co
     std::string dir = base_path_ + "/" + station + "/" + product + "/" + timestamp;
     if (!ensure_directory_exists(dir)) return false;
     
-    json metadata = {
-        {"s", station}, {"p", product}, {"t", timestamp},
-        {"f", "b"}, {"tilts", tilts}, {"r", num_rays}, {"g", num_gates},
-        {"gs", gate_spacing}, {"fg", first_gate}, {"v", values.size()}
-    };
+    RdaGrid grid;
+    grid.volume = true;
+    grid.tilts = &tilts;
+    grid.num_rays = num_rays;
+    grid.num_gates = num_gates;
+    grid.gate_spacing = gate_spacing;
+    grid.first_gate = first_gate;
+    grid.bitmask = &bitmask;
+    grid.values = &values;
+    grid.encoding = encoding;
+    const std::vector<uint8_t> uncompressed = encode_rda_payload(grid, station, product, timestamp, dualpol_meta);
 
-    const size_t value_bytes = encoding.bits == 16 ? 2 : 1;
-    metadata["v"] = values.size() / value_bytes;
-    if (encoding.bits == 16) metadata["b"] = 16;
-    if (encoding.has_range()) {
-        metadata["qmin"] = encoding.qmin;
-        metadata["qmax"] = encoding.qmax;
-    }
-
-    if (dualpol_meta.sys_diff_refl != 0.0f || dualpol_meta.sys_diff_phase != 0.0f) {
-        metadata["dualpol"] = {
-            {"sys_diff_refl", dualpol_meta.sys_diff_refl},
-            {"sys_diff_phase", dualpol_meta.sys_diff_phase}
-        };
-    }
-    
-    std::string metadata_str = metadata.dump();
-    uint32_t metadata_size = metadata_str.size();
-    
-    std::vector<uint8_t> uncompressed;
-    uncompressed.reserve(4 + metadata_size + bitmask.size() + values.size());
-    uncompressed.insert(uncompressed.end(), reinterpret_cast<uint8_t*>(&metadata_size), reinterpret_cast<uint8_t*>(&metadata_size) + 4);
-    uncompressed.insert(uncompressed.end(), metadata_str.begin(), metadata_str.end());
-    uncompressed.insert(uncompressed.end(), bitmask.begin(), bitmask.end());
-    uncompressed.insert(uncompressed.end(), values.begin(), values.end());
-    
     auto compressed = sci::core::ZlibUtils::gzip_compress(uncompressed.data(), uncompressed.size(),
                                                          sci::core::ZlibUtils::kGzipBestCompression);
     if (compressed.empty()) return false;

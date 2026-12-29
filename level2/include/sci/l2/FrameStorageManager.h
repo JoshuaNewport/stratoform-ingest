@@ -25,6 +25,7 @@
 #include <thread>
 #include <atomic>
 #include <condition_variable>
+#include "sci/l2/FrameEncoder.h"
 #include "sci/l2/RadarFrame.h"
 #include "sci/l2/DatabaseUtils.h"
 #include <memory>
@@ -35,18 +36,6 @@ using json = nlohmann::json;
 namespace fs = std::filesystem;
 
 constexpr size_t MAX_INDEX_CACHE_SIZE = 64;
-
-/**
- * How the packed values of a frame are encoded. 16-bit values are stored
- * little-endian; with a range, the frame metadata carries "b", "qmin" and
- * "qmax" and a level decodes as qmin + level / (2^b - 1) * (qmax - qmin).
- */
-struct ValueEncoding {
-    int bits = 8;
-    float qmin = 0.0f;
-    float qmax = 0.0f;
-    bool has_range() const { return qmax > qmin; }
-};
 
 struct AsyncWriteTask {
     enum Type {
