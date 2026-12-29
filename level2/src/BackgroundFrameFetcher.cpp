@@ -18,7 +18,11 @@
 #include <cstring>
 #include <fstream>
 #include <cstdlib>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include "sci/aws/S3.h"
+#include "sci/aws/Buckets.h"
 
 namespace sci::l2 {
 
@@ -74,6 +78,12 @@ BackgroundFrameFetcher::BackgroundFrameFetcher(
     load_config_from_disk();
     load_state_from_disk();
     reinitialize_pools();
+    // CPU budget: fixed for the life of the fetcher (not reconfigurable).
+    int cpu = config_.cpu_threads;
+    if (cpu <= 0) cpu = static_cast<int>(std::min(4u, std::max(1u, std::thread::hardware_concurrency())));
+    cpu_slots_ = std::make_shared<CpuSlots>(cpu);
+    RadarDecompression::set_decompress_threads(static_cast<unsigned>(std::max(1, config_.decompress_threads)));
+    if (storage_) storage_->set_gzip_level(config_.gzip_level);
 }
 
 BackgroundFrameFetcher::~BackgroundFrameFetcher() {
@@ -88,6 +98,9 @@ void BackgroundFrameFetcher::start() {
     is_running_.store(true);
     
     discovery_loop_thread_ = std::thread([this]() { this->discovery_loop(); });
+    if (config_.source == "chunks") {
+        chunk_loop_thread_ = std::thread([this]() { this->chunk_loop(); });
+    }
     fetch_thread_ = std::thread([this]() { this->fetch_loop(); });
     cleanup_thread_ = std::thread([this]() { this->cleanup_loop(); });
 }
@@ -106,6 +119,9 @@ void BackgroundFrameFetcher::stop() {
 
     if (discovery_loop_thread_.joinable()) {
         discovery_loop_thread_.join();
+    }
+    if (chunk_loop_thread_.joinable()) {
+        chunk_loop_thread_.join();
     }
     
     if (fetch_thread_.joinable()) {
@@ -423,16 +439,24 @@ void BackgroundFrameFetcher::process_discovery_batch(const DiscoveryBatch& batch
         return should_stop_.load() || (buffer_pool && buffer_pool->is_shutdown());
     };
 
+    std::shared_ptr<CpuSlots> slots;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        slots = cpu_slots_;
+    }
+
     for (const auto& item : batch.items) {
         if (is_stopped()) break;
+        if (config.source == "chunks" &&
+            (chunk_volume_active(item.station, item.timestamp) || volume_complete(item.station, item.timestamp, config))) {
+            continue;  // the real-time path has it
+        }
 
-        ScopedBuffer raw_data(buffer_pool);
-        if (!raw_data.valid()) continue;
-
+        std::vector<uint8_t> raw_data;
         sci::aws::GetOptions get_opts;
         get_opts.should_stop = is_stopped;
         std::string fetch_error;
-        if (!sci::aws::get_object(*s3_client, item.bucket, item.key, *raw_data, &fetch_error, get_opts)) {
+        if (!sci::aws::get_object(*s3_client, item.bucket, item.key, raw_data, &fetch_error, get_opts)) {
             if (is_stopped()) break;
             this->log_error("Failed to get object " + item.key + ": " + fetch_error);
             frames_failed_.fetch_add(1);
@@ -446,59 +470,51 @@ void BackgroundFrameFetcher::process_discovery_batch(const DiscoveryBatch& batch
         }
 
         if (is_stopped()) break;
-        if (raw_data->empty()) {
+        if (raw_data.empty()) {
             continue;
         }
 
-        ScopedBuffer decompressed_data(buffer_pool);
-        if (!decompressed_data.valid()) continue;
-        decompressed_data->clear();
-
-        auto frames = parse_nexrad_level2_multi(*raw_data, item.station, item.timestamp, config.products, decompressed_data.get(), config.generate_3d);
-        
-        // Release buffers early to avoid deadlocks when processing many products
-        raw_data.reset();
-        decompressed_data.reset();
+        // Decode and write under one CPU slot. volumetric_3d (generate_3d)
+        // is not used by the RDA writer, so it is not built.
+        if (slots) slots->acquire();
+        auto frames = parse_nexrad_level2_multi(raw_data, item.station, item.timestamp, config.products, nullptr, false);
+        std::vector<uint8_t>().swap(raw_data);
 
         for (auto& pair : frames) {
             if (is_stopped()) break;
             const std::string& product = pair.first;
             auto& frame = pair.second;
-            if (is_stopped()) break;
+            try {
+                if (!frame || frame->available_tilts.empty()) continue;
 
-                try {
-                    if (!frame || frame->available_tilts.empty()) continue;
-
-                    const FrameWriteResult written = write_rda_frames(
-                        *storage_, *frame, item.station, product, item.timestamp,
-                        config.save_individual_tilts, config.save_volumetric, is_stopped);
-                    const size_t saved = written.tilts + (config.save_individual_tilts ? 0 : (written.volume ? 1 : 0));
-                    if (saved > 0) {
-                        frames_fetched_.fetch_add(saved);
-                        std::lock_guard<std::mutex> lock(stats_mutex_);
-                        auto& st = station_stats_[item.station];
-                        st.frames_fetched += saved;
-                        st.last_fetch_timestamp = std::chrono::system_clock::now().time_since_epoch().count();
-                        st.last_frame_timestamp = item.timestamp;
-                    }
-                    if (is_stopped()) continue;
-
-                    // CRITICAL: Reclaim memory from RadarFrame as soon as it's processed and saved
-                    frame->clear_data();
-                    
-                } catch (const std::exception& e) {
-                    this->log_error("Exception parsing/processing " + product + " for " + item.station + ": " + e.what());
-                } catch (...) {
-                    this->log_error("Unknown exception parsing/processing " + product + " for " + item.station);
+                const FrameWriteResult written = write_rda_frames(
+                    *storage_, *frame, item.station, product, item.timestamp,
+                    config.save_individual_tilts, config.save_volumetric, is_stopped);
+                const size_t saved = written.tilts + (config.save_individual_tilts ? 0 : (written.volume ? 1 : 0));
+                if (saved > 0) {
+                    frames_fetched_.fetch_add(saved);
+                    std::lock_guard<std::mutex> lock(stats_mutex_);
+                    auto& st = station_stats_[item.station];
+                    st.frames_fetched += saved;
+                    st.last_fetch_timestamp = std::chrono::system_clock::now().time_since_epoch().count();
+                    st.last_frame_timestamp = item.timestamp;
                 }
+                // Reclaim memory from RadarFrame as soon as it's processed and saved
+                frame->clear_data();
+            } catch (const std::exception& e) {
+                this->log_error("Exception parsing/processing " + product + " for " + item.station + ": " + e.what());
+            } catch (...) {
+                this->log_error("Unknown exception parsing/processing " + product + " for " + item.station);
+            }
         }
+        frames.clear();
+        if (slots) slots->release();
+#if defined(__GLIBC__)
+        malloc_trim(0);  // return the volume's memory (see ChunkIngest.cpp)
+#endif
         last_fetch_timestamp_.store(std::chrono::system_clock::now().time_since_epoch().count());
     }
-
-    // Update index once per batch after ALL items and ALL products are saved
-    for (const auto& product : config.products) {
-        storage_->update_index(batch.station, product);
-    }
+    // Index rows are written with each frame (write_rda_frames).
 }
 
 void BackgroundFrameFetcher::fetch_frame_for_station(const std::string& station) {
@@ -581,9 +597,19 @@ void BackgroundFrameFetcher::fetch_frame_for_station(const std::string& station)
         batch.station = station;
 
         std::string new_last_key = last_key;
+        bool chunks_mode = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            chunks_mode = config_.source == "chunks";
+        }
         for (const auto& obj : target_objects) {
             if (should_stop_.load()) break;
-            
+            // Chunks mode: the archive bucket is only a backstop. A volume
+            // the real-time path is still finishing must not be fetched
+            // twice, so wait until the archive object is a few minutes old
+            // (and do not mark it seen before then).
+            if (chunks_mode && std::chrono::system_clock::now() - obj.last_modified < std::chrono::minutes(3)) break;
+
             const std::string& key = obj.key;
             
             std::string filename = key.substr(key.find_last_of('/') + 1);
@@ -699,6 +725,9 @@ json BackgroundFrameFetcher::get_statistics() const {
             };
         }
 
+        stats["source"] = config_.source;
+        stats["gzip_level"] = storage_ ? storage_->gzip_level() : 0;
+        if (cpu_slots_) stats["cpu_slots"] = {{"total", cpu_slots_->total()}, {"busy", cpu_slots_->busy()}};
         {
             std::lock_guard<std::mutex> lock(active_scans_mutex_);
             stats["active_discovery_scans"] = {
@@ -738,6 +767,8 @@ json BackgroundFrameFetcher::get_statistics() const {
         stats["station_stats"] = s_stats;
         stats["total_stations_tracked"] = station_stats_.size();
     }
+
+    stats["chunks"] = chunk_statistics();
 
     if (storage_) {
         stats["total_disk_usage_bytes"] = storage_->get_total_disk_usage();
