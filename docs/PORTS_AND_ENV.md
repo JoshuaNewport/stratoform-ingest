@@ -75,10 +75,14 @@ stderr.
 | Variable | Meaning | Deprecated name |
 | --- | --- | --- |
 | `SC_L2_MONITORED_STATIONS` | Comma-separated station IDs, or `ALL` / `*` (default `KTLX,KCRP,KEWX`) | `NEXRAD_MONITORED_STATIONS` |
-| `SC_L2_THREADS` | Fetcher worker threads (`--threads` wins) | `NEXRAD_THREADS` |
+| `SC_L2_SOURCE` | `chunks` (default: real-time chunks bucket, archive as backstop) or `archive` (`--source` wins) | |
+| `SC_L2_CPU_THREADS` | Volumes decoded/encoded at once (default min(4, cores); `--cpu-threads` wins) | |
+| `SC_L2_DECOMPRESS_THREADS` | bzip2 threads per archive volume (default 1; `--decompress-threads` wins) | |
+| `SC_L2_GZIP_LEVEL` | gzip level of frame files, 1-9 (default 4; `--gzip-level` wins) | |
+| `SC_L2_THREADS` | Archive volumes fetched at once (`--threads` wins) | `NEXRAD_THREADS` |
 | `SC_L2_BUFFER_COUNT` | Pre-allocated buffers (`--buffer-count` wins) | `NEXRAD_BUFFER_COUNT` |
 | `SC_L2_BUFFER_SIZE_MB` | Buffer size in MB (`--buffer-size` wins) | `NEXRAD_BUFFER_SIZE_MB` |
-| `SC_L2_DISCOVERY_THREADS` | S3 discovery threads | `NEXRAD_DISCOVERY_THREADS` |
+| `SC_L2_DISCOVERY_THREADS` | S3 listing/download threads (default 16; network waits only, no CPU slot) | `NEXRAD_DISCOVERY_THREADS` |
 
 `stratoform-l2` also defaults `AWS_METADATA_SERVICE_TIMEOUT=1` and
 `AWS_METADATA_SERVICE_NUM_ATTEMPTS=1` (unless already set) so SDK start-up is
