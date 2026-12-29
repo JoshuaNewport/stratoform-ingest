@@ -373,6 +373,7 @@ bool Parser::LoadData(std::istream& is) {
     
     if (!ParseMessageHeader(message_ss)) return false;
     if (!ParseProductDescriptionBlock(message_ss)) return false;
+    if (headers_only_) return true;
     
     if (IsCompressionEnabled()) {
         size_t message_len = message_header_.length_of_message;
@@ -425,6 +426,13 @@ bool Parser::LoadData(std::istream& is) {
         // Even if symbology parsing fails, we have valid header/PDB data
         return true;
     }
+}
+
+bool Parser::LoadHeaders(const std::vector<uint8_t>& prefix) {
+    headers_only_ = true;
+    const bool ok = LoadData(prefix);
+    headers_only_ = false;
+    return ok;
 }
 
 bool Parser::LoadData(const std::vector<uint8_t>& bytes) {
@@ -722,15 +730,7 @@ static void RasterToPolar(RadarFrame& frame) {
     frame.first_gate_dist = 0.0f;
 }
 
-RadarFrame Parser::ExtractRadarFrame() const {
-    RadarFrame frame;
-    frame.station_id = wmo_header_.icao;
-    frame.product_code = pdb_.product_code;
-    frame.level1_range_folded = ProductHasRangeFoldLevel(pdb_.product_code);
-    frame.timestamp = FormatTimestamp(pdb_.volume_scan_date, pdb_.volume_scan_start_time);
-    
-    frame.elevation = (int16_t)pdb_.product_dependent_30 * 0.1f;
-
+float Parser::TiltElevation() const {
     // VIL and Digital VIL are volume-integrated composite products, not a
     // single antenna tilt. The elevation-like value in the PDB is not a real
     // tilt, so normalize it before storage to avoid bogus 6.4/19.5-style file
@@ -740,11 +740,20 @@ RadarFrame Parser::ExtractRadarFrame() const {
         // product-dependent data for them. Store them all as the 0.0 sweep.
         case 32: case 37: case 57: case 134: case 135: case 169: case 170:
         case 172: case 173: case 176: case 177:
-            frame.elevation = 0.0f;
-            break;
+            return 0.0f;
         default:
-            break;
+            return (int16_t)pdb_.product_dependent_30 * 0.1f;
     }
+}
+
+RadarFrame Parser::ExtractRadarFrame() const {
+    RadarFrame frame;
+    frame.station_id = wmo_header_.icao;
+    frame.product_code = pdb_.product_code;
+    frame.level1_range_folded = ProductHasRangeFoldLevel(pdb_.product_code);
+    frame.timestamp = FormatTimestamp(pdb_.volume_scan_date, pdb_.volume_scan_start_time);
+    
+    frame.elevation = TiltElevation();
 
     frame.latitude = pdb_.latitude;
     frame.longitude = pdb_.longitude;

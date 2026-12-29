@@ -68,6 +68,21 @@ struct EncodedFrame {
     std::vector<uint8_t> rda;    // uncompressed RDA bytes
 };
 
+// What a product's headers say about where it will be stored, read without
+// decoding its data (Parser::LoadHeaders). `filename` and `category` match
+// what EncodeLevel3Product produces for the whole product.
+struct ProductHeader {
+    int16_t product_code = 0;
+    bool feature = false;
+    std::string category;
+    float elevation = 0.0f;
+    std::string filename;
+};
+
+// Reads the headers from the first part of a raw product (2 KB is plenty
+// for an uncompressed product). Returns false when they do not parse.
+bool PeekLevel3Product(const std::vector<uint8_t>& prefix, ProductHeader& out);
+
 // Converts one raw Level III product. `station`, `awips` and `timestamp`
 // come from the bucket key, as in the daemon. Returns false with `error` set
 // when the product does not parse or holds no data.

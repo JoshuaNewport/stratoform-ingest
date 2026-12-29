@@ -17,6 +17,10 @@ public:
     bool LoadData(std::istream& is);
     // Zero-copy-ish entry point that parses directly from an in-memory buffer.
     bool LoadData(const std::vector<uint8_t>& bytes);
+    // Parses only the headers and product description block, so a prefix of
+    // the product (its first ~2 KB) is enough. Products wrapped in zlib/gzip
+    // may need more; callers fall back to the whole product.
+    bool LoadHeaders(const std::vector<uint8_t>& prefix);
 
     const WmoHeader& wmo_header() const { return wmo_header_; }
     const CcbHeader& ccb_header() const { return ccb_header_; }
@@ -26,6 +30,10 @@ public:
     const SymbologyBlock& symbology_block() const { return symbology_; }
 
     RadarFrame ExtractRadarFrame() const;
+
+    // The antenna tilt a radar frame is stored under (0.0 for volume and
+    // composite products). Valid after LoadHeaders or LoadData.
+    float TiltElevation() const;
 
     // For symbology-based products (STI/HI/TVS/TRU): returns decoded points,
     // tracks, symbols and the text blocks that carry their attributes.
@@ -65,6 +73,7 @@ private:
     std::vector<uint8_t> graphic_block_;
     std::vector<uint8_t> tabular_block_;
     bool compressed_ = false;
+    bool headers_only_ = false;
 };
 
 } // namespace sci::l3
