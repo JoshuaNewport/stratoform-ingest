@@ -42,6 +42,26 @@ constexpr size_t MAX_DECOMPRESSED_BYTES = size_t(512) * 1024 * 1024;
 bool auto_decompress(const std::vector<uint8_t>& data, 
                      std::vector<uint8_t>& decompressed);
 
+/**
+ * Threads used to decompress the bzip2 records of one LDM volume (default 1).
+ * Records are independent streams; with more than one thread they are
+ * decompressed in parallel and concatenated in order, so the output is the
+ * same. Process-wide; values below 1 mean 1.
+ */
+void set_decompress_threads(unsigned threads);
+unsigned decompress_threads();
+
+/**
+ * Decompress a run of LDM records ([4-byte control word][bzip2 stream]...)
+ * with no volume header in front, as in one chunk of the real-time Level II
+ * bucket, appending the messages to `out`. Stops at the first bad record and
+ * keeps the complete ones before it. Returns the number of records decoded,
+ * or -1 when the output would pass MAX_DECOMPRESSED_BYTES. `records_found`,
+ * when given, receives the number of records in the input.
+ */
+long decompress_ldm_records(const uint8_t* data, size_t size, std::vector<uint8_t>& out,
+                            size_t* records_found = nullptr);
+
 }  // namespace RadarDecompression
 
 } // namespace sci::l2
