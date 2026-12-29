@@ -60,6 +60,9 @@ private:
     void CaptureTextBlocks(std::istream& is, bool compressed);
     bool FinishParsing(std::istream& is, std::streampos message_start);
     bool Decompress(std::istream& is, std::string& out);
+    // Largest decompressed product accepted. Real products are under ~2 MB
+    // (super-res: 720 radials x 1840 gates); this is a safety ceiling.
+    static constexpr size_t kMaxBzip2Output = 32u << 20;
     bool DecompressBzip2(std::istream& is, std::ostream& os, size_t compressed_size);
     bool IsCompressionEnabled() const;
     std::string FormatTimestamp(uint16_t volume_scan_date, uint32_t volume_scan_start_time) const;

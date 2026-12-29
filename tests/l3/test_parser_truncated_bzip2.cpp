@@ -3,15 +3,23 @@
 // rejected, not spin: libbz2 answers a cut-short stream with BZ_OK and no
 // progress on every call, which used to pin a fetch thread at 100% CPU
 // forever. A watchdog alarm turns a regression into a failure, not a hang.
+//
+// The header's length is not trusted either (stratoform-ingest#134): a header
+// claiming gigabytes must not allocate them, and a bzip2 bomb must stop at
+// Parser::kMaxBzip2Output. An address-space limit turns a regression into a
+// failed allocation instead of a machine running out of memory.
 #include "sci/l3/LevelIII_Parser.h"
 
 #include <bzlib.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <cassert>
 #include <csignal>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -66,9 +74,13 @@ std::vector<uint8_t> product(const std::vector<uint8_t>& stream, uint32_t claime
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::signal(SIGALRM, onAlarm);
     alarm(30);
+    // 768 MB of address space: enough for the test, far below the
+    // gigabytes an unchecked header length asks for.
+    const rlimit cap{768u << 20, 768u << 20};
+    setrlimit(RLIMIT_AS, &cap);
 
     std::vector<uint8_t> payload(200000);
     uint32_t x = 7;
@@ -100,6 +112,36 @@ int main() {
         if (parser.LoadData(cut)) {
             assert(parser.ExtractRadarFrame().ray_count == 0);
         }
+    }
+
+    // The header claims about 4 GB; the object holds only the real stream.
+    // Decoding reads what is there and must not allocate the claim.
+    {
+        Parser parser;
+        (void)parser.LoadData(product(stream, 0xFFFFFF00u - 120u));
+    }
+
+    // A bzip2 bomb: 40 MB of zeros compress to a few hundred bytes. The
+    // output stops at the ceiling and the product is rejected.
+    {
+        std::vector<uint8_t> zeros(40u << 20, 0);
+        const std::vector<uint8_t> bomb = bz2(zeros);
+        zeros.clear();
+        zeros.shrink_to_fit();
+        assert(bomb.size() < 100000);
+        Parser parser;
+        if (parser.LoadData(product(bomb, static_cast<uint32_t>(bomb.size())))) {
+            assert(parser.ExtractRadarFrame().ray_count == 0);
+        }
+    }
+
+    // The fuzz input that found it: a 4.3 GB claim in a few hundred bytes.
+    if (argc > 1) {
+        std::ifstream in(argv[1], std::ios::binary);
+        assert(in);
+        const std::vector<uint8_t> raw{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        Parser parser;
+        (void)parser.LoadData(raw);
     }
 
     std::cout << "test_parser_truncated_bzip2: OK" << std::endl;

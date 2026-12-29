@@ -379,6 +379,13 @@ bool Parser::LoadData(std::istream& is) {
         size_t message_len = message_header_.length_of_message;
         size_t prefix_len = 18 + 102; // Message Header (18) + PDB (102 bytes)
         size_t compressed_size = (message_len > prefix_len) ? message_len - prefix_len : 0;
+        // The header's length is not trusted: never read (or allocate) more
+        // than the product actually holds after the header and PDB.
+        const std::streamoff here = message_ss.tellg();
+        const size_t message_bytes = data.size() - (divider_pos - 18);
+        const size_t available = (here >= 0 && static_cast<size_t>(here) <= message_bytes)
+                                     ? message_bytes - static_cast<size_t>(here) : 0;
+        compressed_size = std::min(compressed_size, available);
         
         std::stringstream bzip2_decompressed;
         if (DecompressBzip2(message_ss, bzip2_decompressed, compressed_size)) {
@@ -989,6 +996,7 @@ bool Parser::DecompressBzip2(std::istream& is, std::ostream& os, size_t compress
     
     const size_t OUT_CHUNK = 65536;
     char out[OUT_CHUNK];
+    size_t total_out = 0;
     do {
         strm.next_out = out; strm.avail_out = OUT_CHUNK;
         ret = BZ2_bzDecompress(&strm);
@@ -1002,6 +1010,13 @@ bool Parser::DecompressBzip2(std::istream& is, std::ostream& os, size_t compress
         // libbz2 return BZ_OK with all input used and nothing produced on
         // every call: without this check the loop spins forever.
         if (ret == BZ_OK && strm.avail_in == 0 && produced == 0) {
+            BZ2_bzDecompressEnd(&strm);
+            return false;
+        }
+        // A bzip2 bomb (or a corrupt stream that happens to decode) must not
+        // grow the output without limit.
+        total_out += produced;
+        if (total_out > kMaxBzip2Output) {
             BZ2_bzDecompressEnd(&strm);
             return false;
         }
