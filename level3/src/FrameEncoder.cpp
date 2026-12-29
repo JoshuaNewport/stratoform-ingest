@@ -102,6 +102,20 @@ bool IsNullPrecipProduct(int16_t code) {
 }
 } // namespace
 
+bool PeekLevel3Product(const std::vector<uint8_t>& prefix, ProductHeader& out) {
+    out = ProductHeader{};
+    Parser parser;
+    if (!parser.LoadHeaders(prefix)) return false;
+    out.product_code = parser.product_description_block().product_code;
+    const char* category = GetProductStorageCategory(out.product_code);
+    if (!category || !*category || std::string(category) == "unknown") return false;
+    out.category = category;
+    out.feature = IsFeatureProduct(out.product_code);
+    out.elevation = out.feature ? 0.0f : StoredElevation(out.product_code, parser.TiltElevation());
+    out.filename = SweepFileName(out.elevation);
+    return true;
+}
+
 bool EncodeLevel3Product(const std::vector<uint8_t>& raw, const std::string& station,
                          const std::string& awips, const std::string& timestamp,
                          uint8_t configured_bits, EncodedFrame& out, std::string* error) {

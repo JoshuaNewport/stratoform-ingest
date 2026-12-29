@@ -168,6 +168,9 @@ void rejects_garbage() {
     assert(!error.empty());
     std::vector<uint8_t> junk(4096, 0xAB);
     assert(!EncodeLevel3Product(junk, "KDGX", "N0G", "20230325_010039", 8, out, &error));
+    ProductHeader header;
+    assert(!PeekLevel3Product({}, header));
+    assert(!PeekLevel3Product(junk, header));
 }
 
 } // namespace
