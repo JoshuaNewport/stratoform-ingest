@@ -45,6 +45,9 @@ void ProductDatabase::InitializeProducts() {
     // AWIPS letters: NY = lowest (SAILS) cut, N0 = 0.5, NA = 0.9, N1 = 1.3,
     // NB = 1.8, N2 = 2.4, N3 = 3.1 degrees on most VCPs.
     add_product(37, "NCR", "Composite Reflectivity", {"NCR"}, "reflectivity", "composite_reflectivity", false, {0xBA07});
+    // VAD Wind Profile: one table of winds by height per volume (WSR-88D
+    // only). Stored as a feature frame whose payload has a "vad" array.
+    add_product(48, "VWP", "VAD Wind Profile", {"NVW"}, "vad_wind_profile", "vad_wind_profile", false, {4, 8, 10});
     add_product(56, "SRM", "Storm Relative Mean Radial Velocity", {"N0S"}, "velocity", "storm_relative_velocity", false, {0xAF1F});
     // Symbology-based (non-grid) storm-cell products. These are stored through
     // FeatureFrame rather than the ray/gate bitmask path. NHI/NTV only appear

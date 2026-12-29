@@ -225,6 +225,29 @@ std::vector<uint8_t> RdaWriter::EncodeFeature(const FeatureFrame& frame) {
         {"features", features},
         {"text_lines", frame.text_lines}
     };
+    if (frame.product_code == kVadWindProfileCode) {
+        // One object per table row; "w" and "div" are null where the table
+        // says NA. Heights are feet MSL, speeds knots, u/v m/s.
+        // Values go out at the table's own precision (at most four
+        // decimals), not as the float's nearest binary value.
+        const auto exact = [](float value) { return std::round(static_cast<double>(value) * 1e4) / 1e4; };
+        json vad = json::array();
+        for (const auto& row : frame.vad) {
+            vad.push_back({
+                {"h", row.altitude_ft},
+                {"u", exact(row.u_ms)},
+                {"v", exact(row.v_ms)},
+                {"w", row.has_w ? json(exact(row.w_cms)) : json(nullptr)},
+                {"dir", row.direction_deg},
+                {"spd", row.speed_kt},
+                {"rms", exact(row.rms_kt)},
+                {"div", row.has_divergence ? json(exact(row.divergence)) : json(nullptr)},
+                {"srng", exact(row.slant_range_nm)},
+                {"elev", exact(row.elevation_deg)}
+            });
+        }
+        payload["vad"] = std::move(vad);
+    }
 
     const std::string metadata_text = metadata.dump();
     const std::string payload_text = payload.dump();

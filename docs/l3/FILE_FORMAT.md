@@ -73,6 +73,37 @@ For products whose data level 1 means "range folded" (digital velocity 99/154, s
 - **Layout**: same bit order and bin mapping as the main bitmask. A set bit means the bin was range folded: the radar saw an echo there but could not place it in range, so no value exists. It is not clear air.
 - Frames without range-folded bins have neither the key nor the mask and are byte-identical to frames written before this section existed. Readers that ignore `rf` simply stop after the quantized values.
 
+## Feature frames (`f: "v"`)
+
+Products made of symbology or text rather than a ray/gate grid (storm tracks 58, hail index 59, TVS 61, mesocyclones 141, VAD Wind Profile 48; `IsFeatureProduct` in `ProductInfo.cpp`) are stored as `0.0.RDA` with `"f": "v"`. After gzip decompression:
+
+| Offset | Size (bytes) | Description |
+|--------|--------------|-------------|
+| 0 | 4 | Metadata size S (u32, little-endian) |
+| 4 | S | Metadata JSON: `s`, `pc`, `p`, `awips`, `t`, `e` (0), `f` (`"v"`), `lat`, `lon` |
+| 4 + S | 4 | Payload size P (u32, little-endian) |
+| 8 + S | P | Payload JSON |
+
+The payload has `features` (symbology packets: `packet`, `kind`, `i`/`j` in 1/4 km counts east/north of the radar, `radius`, `points`, `attributes`, `text`) and `text_lines` (the product's graphic and tabular text).
+
+### VAD Wind Profile (`p: "vad_wind_profile"`, product 48, AWIPS NVW)
+
+One frame per volume, WSR-88D only. `features` is always empty (the product's symbology is the NWS time-height chart in screen coordinates, not map features). The payload adds `vad`, one object per row of the product's VAD table, in table order (ascending height):
+
+| Key | Unit | Meaning |
+|-----|------|---------|
+| `h` | ft MSL | Height (table ALT x 100) |
+| `u`, `v` | m/s | Wind components, toward east and toward north |
+| `w` | cm/s | Vertical velocity from EVAD, or `null` (table `NA`) |
+| `dir` | deg | Direction the wind blows from |
+| `spd` | kt | Speed |
+| `rms` | kt | RMS error of the VAD fit; higher is less reliable |
+| `div` | 1e-3 / s | Divergence from EVAD, or `null` |
+| `srng` | nm | Slant range of the fit |
+| `elev` | deg | Elevation angle of the fit |
+
+A height can appear twice (once from the VAD at a fixed height, once from EVAD). Both rows are kept; a reader drawing one barb per height should pick one, for example the lower `rms`. A volume with no usable winds has an empty `vad` array: that means no data, not calm.
+
 ## Accessing Data
 
 To access data at a specific ray and gate index:
