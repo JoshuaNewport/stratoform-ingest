@@ -197,10 +197,13 @@ int main(int argc, char* argv[]) {
         std::cout << std::string(70, '=') << std::endl;
         std::cout.flush();
 
+        // The status panel redraws every 500 ms; written to a log file it is
+        // only noise (hundreds of KB a minute), so draw it on a terminal only.
+        const bool terminal_ui_enabled = isatty(STDOUT_FILENO);
         auto terminal_ui = std::make_shared<TerminalUI>(frame_fetcher);
 
         while (!shutdown_requested) {
-            terminal_ui->render();
+            if (terminal_ui_enabled) terminal_ui->render();
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
 
