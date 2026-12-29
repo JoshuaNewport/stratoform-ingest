@@ -1,5 +1,9 @@
 #include "sci/l3/PacketHandlers.h"
-#include <netinet/in.h>
+#ifdef _WIN32
+#   include <WinSock2.h>
+#else
+#   include <arpa/inet.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>

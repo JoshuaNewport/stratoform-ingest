@@ -34,7 +34,11 @@ stratoform-ingest/
 ├── aws/                  libsci_aws    (sci::aws)   SDK lifetime, anonymous S3 clients,
 │                                                    paged listings, object/byte-range reads
 ├── level2/               libsci_l2     (sci::l2)    Level II parser, volumes, storage, S3 fetcher
-├── level3/               libsci_l3     (sci::l3)    Level III parser, RDA I/O, storage, S3/SQS fetcher
+├── level3/               libsci_l3     (sci::l3)    Level III RDA reading, storage, S3/SQS fetcher
+│                         libsci_l3_decode (sci::l3_decode) Level III parser + RDA encoding
+│                                                    (FrameEncoder.h); zlib/bzip2/json only, built
+│                                                    on its own via level3/decode.cmake (the app's
+│                                                    archive playback uses it)
 ├── mrms/                 libsci_mrms   (sci::mrms)  MRMS GRIB2 -> RDA (needs ecCodes)
 ├── models/               libsci_models (sci::models) HRRR/GFS/RRFS/GEFS GRIB2 -> RDA (needs ecCodes)
 ├── feeds/                stratoform_feeds (Python) extra vector layers

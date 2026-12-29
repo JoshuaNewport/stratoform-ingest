@@ -15,6 +15,8 @@ public:
                       const std::string& product = std::string());
     static bool Write(const std::string& filename, const ModelFrame& frame);
     static bool WriteFeature(const std::string& filename, const FeatureFrame& frame);
+    // Uncompressed feature RDA bytes, as WriteFeature stores them (gzipped).
+    static std::vector<uint8_t> EncodeFeature(const FeatureFrame& frame);
 
 private:
     // rf_bytes > 0 adds the "rf" key (length of the range-fold mask).

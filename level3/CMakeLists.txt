@@ -6,15 +6,13 @@ find_package(CURL REQUIRED)
 find_package(AWSSDK REQUIRED COMPONENTS sqs core)
 find_package(nlohmann_json QUIET)
 
+# Parsing and RDA encoding live in sci_l3_decode (decode.cmake).
+include(${CMAKE_CURRENT_SOURCE_DIR}/decode.cmake)
+
 add_library(sci_l3 STATIC
-    # Product parsing and RDA format
-    src/LevelIII_Parser.cpp
-    src/PacketHandlers.cpp
-    src/ProductInfo.cpp
-    src/RdaWriter.cpp
+    # RDA reading and model frames
     src/RdaReader.cpp
     src/ModelRdaWriter.cpp
-    src/ProductDatabase.cpp
     # Storage and utilities
     src/util/FrameStorageManager.cpp
     # AWS fetching (S3 plumbing comes from sci_aws)
@@ -32,6 +30,7 @@ target_include_directories(sci_l3 PUBLIC
 )
 target_link_libraries(sci_l3
     PUBLIC
+        sci_l3_decode
         sci_core
         sci_aws
         aws-cpp-sdk-sqs
