@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -178,8 +180,13 @@ std::vector<uint8_t> encode_rda_payload(const RdaGrid& grid, const std::string& 
             {"gs", grid.gate_spacing}, {"fg", grid.first_gate}, {"v", values.size()}
         };
     } else {
+        // "e" is the published tilt, the value the file is named after
+        // (0.527 -> 0.5.RDA, "e": 0.5): readers match frames to the selected
+        // tilt by it. The volume frame keeps the measured angles.
+        char tilt_text[32];
+        std::snprintf(tilt_text, sizeof tilt_text, "%.1f", static_cast<double>(grid.tilt));
         metadata = {
-            {"s", station}, {"p", product}, {"t", timestamp}, {"e", grid.tilt},
+            {"s", station}, {"p", product}, {"t", timestamp}, {"e", std::strtod(tilt_text, nullptr)},
             {"f", "b"}, {"r", grid.num_rays}, {"g", grid.num_gates}, {"gs", grid.gate_spacing},
             {"fg", grid.first_gate}, {"v", values.size()}
         };
