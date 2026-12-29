@@ -23,7 +23,7 @@ The metadata block contains essential information about the radar frame or sweep
 - `s`: Station ID (e.g., "KTLX")
 - `p`: Product type (e.g., "reflectivity", "velocity", "spectrum_width", "differential_reflectivity", "differential_phase", "correlation_coefficient")
 - `t`: Timestamp (format: `YYYYMMDD_HHMMSS`)
-- `e`: Elevation angle (tilt) in degrees.
+- `e`: Elevation angle (tilt) in degrees: the published tilt the file is named after, to one decimal (a sweep measured at 0.527 is `0.5.RDA` with `"e": 0.5`). Readers match frames to the selected tilt by this value. Volume frames list the measured angles in `tilts`.
 - `f`: Format type (`"b"` for bitmask).
 - `r`: Ray count (number of radials in the sweep).
 - `g`: Gate count (number of range bins per ray).

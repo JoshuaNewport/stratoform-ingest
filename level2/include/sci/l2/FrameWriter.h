@@ -4,15 +4,12 @@
 #include <functional>
 #include <string>
 
+#include "sci/l2/FrameEncoder.h"
 #include "sci/l2/FrameStorageManager.h"
 #include "sci/l2/RadarFrame.h"
 
 namespace sci::l2 {
 
-struct FrameWriteResult {
-    std::size_t tilts = 0;  // tilt .RDA files written
-    bool volume = false;    // volumetric.RDA written
-};
 
 /**
  * Write one parsed Level II moment as .RDA frames: one file per tilt and one
