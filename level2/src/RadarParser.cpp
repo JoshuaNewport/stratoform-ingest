@@ -12,6 +12,7 @@
 #include <memory>
 #include <unordered_map>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <chrono>
 
@@ -49,18 +50,11 @@ float group_elevation(float elevation) {
 }
 
 std::string format_timestamp(uint32_t julian_day, uint32_t ms) {
-    using namespace std::chrono;
-    
-    // Use system_clock epoch (1970-01-01 00:00:00 UTC)
-    system_clock::time_point epoch; 
-    
-    // Add days and milliseconds as per ICD requirement
-    // NEXRAD Julian Date is 1-based (1970-01-01 is day 1)
-    auto tp = epoch + 
-              hours(24 * (static_cast<long long>(julian_day) - 1)) + 
-              milliseconds(static_cast<long long>(ms));
-    
-    time_t seconds = system_clock::to_time_t(tp);
+    // NEXRAD Julian dates are 1-based (1970-01-01 is day 1). A corrupt header
+    // can hold any 32-bit value: reject dates past 2200 or a time past the
+    // end of the day instead of overflowing.
+    if (julian_day == 0 || julian_day > 84000 || ms > 86400000u) return {};
+    const time_t seconds = static_cast<time_t>(julian_day - 1) * 86400 + static_cast<time_t>(ms / 1000);
     struct tm tm_info;
     gmtime_r(&seconds, &tm_info);
     
@@ -101,21 +95,6 @@ public:
             return frames;
         }
         
-        const nexrad::VolumeHeader* vol_header = reinterpret_cast<const nexrad::VolumeHeader*>(data.data());
-        
-        char id[5] = {0};
-        std::memcpy(id, vol_header->radar_id, 4);
-        std::string actual_station = std::string(id);
-        
-        uint32_t julian_date = read_be<uint32_t>(reinterpret_cast<const uint8_t*>(&vol_header->julian_date));
-        uint32_t ms = read_be<uint32_t>(reinterpret_cast<const uint8_t*>(&vol_header->milliseconds));
-        std::string actual_timestamp = format_timestamp(julian_date, ms);
-        
-        for (auto& pair : frames) {
-            pair.second->station = actual_station;
-            pair.second->timestamp = actual_timestamp;
-        }
-        
         const uint8_t* parse_data = data.data();
         size_t parse_size = data.size();
         
@@ -135,6 +114,23 @@ public:
         if (parse_size < sizeof(nexrad::VolumeHeader)) {
             segmenter.clear();
             return frames;
+        }
+
+        // Station and time from the volume header, read after decompression
+        // (a gzip or bzip2 file's first bytes are not the header). The hints
+        // stay when the header is missing or implausible.
+        if (std::memcmp(parse_data, "ARCHIVE2", 8) == 0 || std::memcmp(parse_data, "AR2V", 4) == 0) {
+            const nexrad::VolumeHeader* vol_header = reinterpret_cast<const nexrad::VolumeHeader*>(parse_data);
+            char id[5] = {0};
+            std::memcpy(id, vol_header->radar_id, 4);
+            const bool id_ok = std::all_of(id, id + 4, [](char c) { return std::isalnum(static_cast<unsigned char>(c)); });
+            const uint32_t julian_date = read_be<uint32_t>(reinterpret_cast<const uint8_t*>(&vol_header->julian_date));
+            const uint32_t ms = read_be<uint32_t>(reinterpret_cast<const uint8_t*>(&vol_header->milliseconds));
+            const std::string actual_timestamp = format_timestamp(julian_date, ms);
+            for (auto& pair : frames) {
+                if (id_ok) pair.second->station = id;
+                if (!actual_timestamp.empty()) pair.second->timestamp = actual_timestamp;
+            }
         }
         
         size_t offset = 0;
