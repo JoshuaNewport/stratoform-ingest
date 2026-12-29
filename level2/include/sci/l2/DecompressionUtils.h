@@ -23,6 +23,9 @@ constexpr int CTM_HEADER_SIZE = 12;  // Control Transfer Message header
 constexpr int CONTROL_WORD_SIZE = 4;  // LDM control word size
 constexpr int COMPRESSION_RECORD_SIZE = 12;  // Compression record to skip
 constexpr uint32_t NEXRAD_MAGIC = 0x41523256;  // "AR2V"
+// Largest decompressed volume accepted. A real one is under ~200 MB; past
+// this the input is corrupt or hostile (a compression bomb).
+constexpr size_t MAX_DECOMPRESSED_BYTES = size_t(512) * 1024 * 1024;
 
 // ============================================================================
 // Decompression Functions

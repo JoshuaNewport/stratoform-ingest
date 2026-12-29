@@ -34,7 +34,11 @@ DealiasStats dealias_sweep(RadarFrame::Sweep& sweep, float gate_spacing_m,
         const int g = static_cast<int>(std::lround((sweep.bins[i] - first_gate_m) / gate_spacing_m));
         ngates = std::max(ngates, g + 1);
     }
-    if (ngates <= 0) return stats;
+    // Level II sweeps have at most ~1840 gates (460 km at 250 m). Far more
+    // means the gate geometry is corrupt: leave the sweep alone rather than
+    // allocate a grid of billions of cells.
+    constexpr int kMaxGates = 4096;
+    if (ngates <= 0 || ngates > kMaxGates) return stats;
 
     const std::size_t cells = static_cast<std::size_t>(nrays) * ngates;
     constexpr float kEmpty = std::numeric_limits<float>::quiet_NaN();

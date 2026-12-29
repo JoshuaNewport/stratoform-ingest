@@ -82,8 +82,8 @@ bool decompress_bz2_raw(const uint8_t* data, size_t size,
         // OPTIMIZATION 4: Grow by 1.5x for fewer reallocations while reducing memory waste
         if (stream.avail_out == 0) {
             size_t old_size = decompressed.size();
-            // Check for overflow before growing
-            if (old_size > (std::numeric_limits<size_t>::max() / 3) * 2) {
+            if (old_size >= MAX_DECOMPRESSED_BYTES) {
+                std::cerr << "[L2] bzip2 output over " << (MAX_DECOMPRESSED_BYTES >> 20) << " MB; rejected" << std::endl;
                 BZ2_bzDecompressEnd(&stream);
                 decompressed.clear();
                 return false;
@@ -209,8 +209,8 @@ bool decompress_ldm(const std::vector<uint8_t>& data,
             if (stream.avail_out == 0) {
                 size_t current_out_size = decompressed.size() - out_offset;
                 
-                // Check for overflow before growing
-                if (decompressed.size() > (std::numeric_limits<size_t>::max() / 3) * 2) {
+                if (decompressed.size() >= MAX_DECOMPRESSED_BYTES) {
+                    std::cerr << "[L2] volume output over " << (MAX_DECOMPRESSED_BYTES >> 20) << " MB; rejected" << std::endl;
                     BZ2_bzDecompressEnd(&stream);
                     decompressed.resize(out_offset);
                     return false;
@@ -246,9 +246,8 @@ bool decompress_ldm(const std::vector<uint8_t>& data,
 namespace {
 
 // Whole-file gzip, as the archive bucket stores older volumes (*.gz).
-// Capped: a real volume inflates to well under 1 GB.
 bool gunzip(const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
-    constexpr size_t kMaxOut = size_t(1) << 30;
+    constexpr size_t kMaxOut = MAX_DECOMPRESSED_BYTES;
     z_stream zs{};
     if (inflateInit2(&zs, 15 + 32) != Z_OK) return false;
     out.clear();
@@ -267,6 +266,8 @@ bool gunzip(const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
     }
     out.resize(zs.total_out);
     inflateEnd(&zs);
+    if (rc != Z_STREAM_END && out.size() >= kMaxOut)
+        std::cerr << "[L2] gzip output over " << (kMaxOut >> 20) << " MB; rejected" << std::endl;
     return rc == Z_STREAM_END;
 }
 

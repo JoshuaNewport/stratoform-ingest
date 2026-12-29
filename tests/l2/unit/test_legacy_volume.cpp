@@ -5,6 +5,7 @@
 // right tilts, ranges, values and Nyquist, and that sci_l2_decode alone
 // encodes its RDA frames. Links sci_l2_decode only, which also checks that
 // the library is self-contained.
+#include <sys/resource.h>
 #include <zlib.h>
 
 #include <cassert>
@@ -38,7 +39,9 @@ struct Cut {
 };
 
 // REF 30 dBZ at gates 10..20, VEL -10 m/s at Doppler gates 40..60, SW 3 m/s.
-std::vector<uint8_t> buildVolume() {
+// hugeSteps: Doppler radials after the first 10 claim 65 km gates, as a
+// corrupt volume can; the frame keeps the first radial's 250 m.
+std::vector<uint8_t> buildVolume(bool hugeSteps = false) {
     std::vector<uint8_t> v(24, 0);
     std::memcpy(v.data(), "AR2V0001.050", 12);
     const Cut cuts[] = {{0.5f, 1, true, false}, {0.5f, 2, false, true}, {1.5f, 3, true, true}};
@@ -62,7 +65,7 @@ std::vector<uint8_t> buildVolume() {
             be16(rec, p + 18, 0);
             be16(rec, p + 20, uint16_t(int16_t(-375)));
             be16(rec, p + 22, 1000);
-            be16(rec, p + 24, 250);
+            be16(rec, p + 24, hugeSteps && c.doppler && r >= 10 ? 65535 : 250);
             be16(rec, p + 26, c.ref ? 460 : 0);
             be16(rec, p + 28, c.doppler ? 920 : 0);
             uint16_t at = 100;
@@ -74,6 +77,9 @@ std::vector<uint8_t> buildVolume() {
             if (c.doppler) {
                 be16(rec, p + 38, at);
                 for (int g = 40; g <= 60; ++g) rec[p + at + g] = 129 - 2 * 10;
+                // Far gates on the corrupt radials: ~60 000 km out.
+                if (hugeSteps && r >= 10)
+                    for (int g = 900; g < 920; ++g) rec[p + at + g] = 129 - 2 * 10;
                 at += 920;
                 be16(rec, p + 40, at);
                 for (int g = 40; g <= 60; ++g) rec[p + at + g] = 129 + 2 * 3;
@@ -148,5 +154,18 @@ int main() {
     auto frames = parse_nexrad_level2_multi(cut, "KTLX", "t", {"reflectivity"}, nullptr, false);
     assert(frames.empty() || frames.begin()->second->sweeps.empty());
     std::printf("ok: truncated gzip rejected\n");
+
+    // Corrupt gate geometry must not make the dealiaser allocate a grid of
+    // hundreds of millions of cells (found by fuzzing: 24 GB). Run it under
+    // a 512 MB address-space limit.
+    {
+        struct rlimit lim{size_t(512) << 20, size_t(512) << 20};
+        setrlimit(RLIMIT_AS, &lim);
+        auto bad = parse_nexrad_level2_multi(buildVolume(true), "KTLX", "t", {"velocity"}, nullptr, false);
+        assert(bad.size() == 1);
+        auto rda = encode_rda_frames(*bad.at("velocity"), "KTLX", "velocity", "t", true, false);
+        assert(!rda.empty());
+        std::printf("ok: corrupt gate spacing does not blow up the dealiaser\n");
+    }
     return 0;
 }
