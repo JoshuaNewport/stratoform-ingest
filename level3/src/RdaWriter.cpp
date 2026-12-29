@@ -1,4 +1,5 @@
 #include "sci/l3/RdaWriter.h"
+#include "sci/l3/RangeFold.h"
 #include "sci/l3/ProductDatabase.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
@@ -133,13 +134,19 @@ bool RdaWriter::Write(const std::string& filename, const RadarFrame& frame,
     uint32_t valid_count = (frame.storage_bits == 16) ? static_cast<uint32_t>(valid_values16.size()) : static_cast<uint32_t>(valid_values8.size());
     uint32_t valid_data_size = (frame.storage_bits == 16) ? valid_count * 2 : valid_count;
 
+    // Range-folded bins (level 1 of velocity / dual-pol products) go in the
+    // optional mask after the values block; see RangeFold.h.
+    const std::vector<uint8_t> rf_mask = frame.level1_range_folded
+        ? BuildRangeFoldMask(frame.data, total_bins) : std::vector<uint8_t>();
+
     // 2. Create Metadata JSON
-    std::string metadata = CreateMetadataJson(frame, valid_count, product);
+    std::string metadata = CreateMetadataJson(frame, valid_count, product,
+                                              static_cast<uint32_t>(rf_mask.size()));
     uint32_t metadata_size = static_cast<uint32_t>(metadata.size());
 
     // 3. Prepare full buffer for compression
     std::vector<uint8_t> full_buffer;
-    full_buffer.resize(4 + metadata_size + bitmask_size + valid_data_size);
+    full_buffer.resize(4 + metadata_size + bitmask_size + valid_data_size + rf_mask.size());
 
     std::memcpy(full_buffer.data(), &metadata_size, 4);
     std::memcpy(full_buffer.data() + 4, metadata.data(), metadata_size);
@@ -149,6 +156,10 @@ bool RdaWriter::Write(const std::string& filename, const RadarFrame& frame,
         std::memcpy(full_buffer.data() + 4 + metadata_size + bitmask_size, valid_values16.data(), valid_data_size);
     } else {
         std::memcpy(full_buffer.data() + 4 + metadata_size + bitmask_size, valid_values8.data(), valid_data_size);
+    }
+    if (!rf_mask.empty()) {
+        std::memcpy(full_buffer.data() + 4 + metadata_size + bitmask_size + valid_data_size,
+                    rf_mask.data(), rf_mask.size());
     }
 
     // 4. Gzip Compress
@@ -225,7 +236,7 @@ bool RdaWriter::WriteFeature(const std::string& filename, const FeatureFrame& fr
 }
 
 std::string RdaWriter::CreateMetadataJson(const RadarFrame& frame, uint32_t valid_count,
-                                          const std::string& product) {
+                                          const std::string& product, uint32_t rf_bytes) {
     QuantRange qr = GetQuantRange(frame.product_code);
     
     // Override with frame-specific quantization if provided
@@ -254,6 +265,7 @@ std::string RdaWriter::CreateMetadataJson(const RadarFrame& frame, uint32_t vali
     ss << "\"v\":" << valid_count << ",";
     ss << "\"qmin\":" << qr.min << ",";
     ss << "\"qmax\":" << qr.max;
+    if (rf_bytes > 0) ss << ",\"rf\":" << rf_bytes;
     ss << "}";
     return ss.str();
 }
