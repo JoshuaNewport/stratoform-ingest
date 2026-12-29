@@ -48,9 +48,9 @@ behaviour or interface:
 
 ## Build and layout
 
-- `sci_l3` bundles the SQS client with the RDA reader/writer. MRMS now uses
-  `sci_aws` directly, so the AWS SDK is a hard dependency anyway, but the RDA
-  format code would still be cleaner as its own small library.
+- Level III parsing and RDA encoding are now `sci_l3_decode`
+  (`level3/decode.cmake`). `sci_l3` still bundles the SQS client with the RDA
+  reader and the model writer; those could move out the same way.
 - MRMS still uses curl for METARs and the NCEP/NOMADS fallbacks (the HRRR
   surface fields now come from `noaa-hrrr-bdp-pds` by `.idx` byte range,
   with NOMADS `filter_hrrr_sub` only as the fallback).

@@ -1,5 +1,5 @@
 #include "sci/l3/BackgroundFrameFetcher.h"
-#include "sci/l3/RangeFold.h"
+#include "sci/l3/FrameEncoder.h"
 #include "sci/core/Retention.h"
 #include "sci/core/Env.h"
 #include "sci/core/AtomicFile.h"
@@ -1383,31 +1383,18 @@ bool BackgroundFrameFetcher::fetch_and_process(const DiscoveryItem& item) {
             task.first_gate = frame.first_gate_dist;
             task.qmin = frame.qmin;
             task.qmax = frame.qmax;
-            
-            if (frame.storage_bits == 16) {
-                task.storage_bits = 16;
-                task.native16 = true;
-            } else {
+
+            uint8_t configured_bits;
+            {
                 std::lock_guard<std::mutex> cfg_lock(config_mutex_);
-                task.storage_bits = config_.storage_bits;
+                configured_bits = config_.storage_bits;
             }
-            
-            size_t bitmask_bytes = (total_bins + 7) / 8;
-            task.bitmask.reserve(bitmask_bytes);
-            task.bitmask.assign(bitmask_bytes, 0);
-            task.values.reserve(total_bins / 4);
-            
-            static const uint8_t bit_table[] = {0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01};
-            
-            for (uint32_t i = 0; i < total_bins; ++i) {
-                if (frame.data[i] > 1) { // Level 0 (below threshold) and 1 (range folded) are flags, not data
-                    task.bitmask[i >> 3] |= bit_table[i & 7];
-                    task.values.push_back(frame.data[i]);
-                }
-            }
-            if (frame.level1_range_folded) {
-                task.rf_bitmask = BuildRangeFoldMask(frame.data, total_bins);
-            }
+            SweepPayload payload = BuildSweepPayload(frame, configured_bits);
+            task.storage_bits = payload.storage_bits;
+            task.native16 = payload.native16;
+            task.bitmask = std::move(payload.bitmask);
+            task.values = std::move(payload.values);
+            task.rf_bitmask = std::move(payload.rf_bitmask);
             
             // Capture timestamp and station BEFORE moving task
             std::string captured_timestamp = task.timestamp;

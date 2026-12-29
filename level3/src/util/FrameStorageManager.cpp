@@ -1,4 +1,5 @@
 #include "sci/l3/FrameStorageManager.h"
+#include "sci/l3/FrameEncoder.h"
 #include "sci/core/Retention.h"
 #include "sci/core/AtomicFile.h"
 #include "sci/core/ZlibUtils.h"
@@ -17,10 +18,6 @@ namespace sci::l3 {
 
 namespace {
     bool VERBOSE_LOGGING = false;
-
-    bool IsVilProductCode(int16_t product_code) {
-        return product_code == 134;
-    }
 
     void log_info(const std::string& msg) {
         if (VERBOSE_LOGGING) std::cout << "ℹ️  " << msg << std::endl;
@@ -322,9 +319,7 @@ std::string FrameStorageManager::get_frame_path(const std::string& station, int1
 bool FrameStorageManager::save_frame_bitmask(const std::string& station, int16_t product_code, const std::string& product_name, const std::string& timestamp, float elevation, uint16_t num_rays, uint16_t num_gates, float gate_spacing, float first_gate, const std::vector<uint8_t>& bitmask, const std::vector<uint16_t>& values, uint8_t storage_bits, bool auto_update_index, float qmin, float qmax, sqlite3* db, bool native16, const std::vector<uint8_t>& rf_bitmask) {
     // VIL/DVL are composite products with no native tilt. Normalize here as a
     // defensive backstop so all writers produce 0.0.RDA with e=0.0.
-    if (IsVilProductCode(product_code)) {
-        elevation = 0.0f;
-    }
+    elevation = StoredElevation(product_code, elevation);
 
     log_info("save_frame_bitmask: " + station + "/" + product_name + "/" + timestamp + " elev=" + std::to_string(elevation) + " rays=" + std::to_string(num_rays) + " gates=" + std::to_string(num_gates) + " values=" + std::to_string(values.size()));
 
@@ -339,47 +334,25 @@ bool FrameStorageManager::save_frame_bitmask(const std::string& station, int16_t
         return false;
     }
 
-    // "p" is the product (storage category, e.g. "super_res_reflectivity"),
-    // as FILE_FORMAT.md documents and the client reads it; the AWIPS id of the
-    // source product (e.g. "N0B") is kept in "awips".
-    json metadata = {
-        {"s", station}, {"pc", product_code}, {"p", storage_category}, {"awips", product_name},
-        {"t", timestamp}, {"e", elevation},
-        {"f", "b"}, {"b", (int)storage_bits}, {"r", num_rays}, {"g", num_gates}, {"gs", gate_spacing},
-        {"fg", first_gate}, {"v", values.size()}, {"qmin", qmin}, {"qmax", qmax}
-    };
-    // Optional range-fold mask (RangeFold.h). It must match the main bitmask
-    // in size; anything else is dropped rather than written malformed.
-    const bool write_rf = !rf_bitmask.empty() && rf_bitmask.size() == bitmask.size();
-    if (write_rf) metadata["rf"] = rf_bitmask.size();
-
-    std::string metadata_str = metadata.dump();
-    uint32_t metadata_size = (uint32_t)metadata_str.size();
-
-    uint32_t values_bytes = values.size() * (storage_bits / 8);
-    std::vector<uint8_t> uncompressed;
-    uncompressed.reserve(4 + metadata_size + bitmask.size() + values_bytes);
-    uncompressed.insert(uncompressed.end(), reinterpret_cast<uint8_t*>(&metadata_size), reinterpret_cast<uint8_t*>(&metadata_size) + 4);
-    uncompressed.insert(uncompressed.end(), metadata_str.begin(), metadata_str.end());
-    uncompressed.insert(uncompressed.end(), bitmask.begin(), bitmask.end());
-    
-    if (storage_bits == 16) {
-        std::vector<uint16_t> values16;
-        values16.reserve(values.size());
-        for (auto v : values) {
-            uint16_t val = v;
-            if (!native16 && val <= 255) val = val * 257;
-            values16.push_back(val);
-        }
-        uncompressed.insert(uncompressed.end(), reinterpret_cast<const uint8_t*>(values16.data()), reinterpret_cast<const uint8_t*>(values16.data()) + values.size() * 2);
-    } else {
-        std::vector<uint8_t> values8;
-        values8.reserve(values.size());
-        for (auto v : values) values8.push_back(static_cast<uint8_t>(v));
-        uncompressed.insert(uncompressed.end(), values8.begin(), values8.end());
-    }
-
-    if (write_rf) uncompressed.insert(uncompressed.end(), rf_bitmask.begin(), rf_bitmask.end());
+    SweepHeader header;
+    header.station = station;
+    header.product_code = product_code;
+    header.awips = product_name;
+    header.timestamp = timestamp;
+    header.elevation = elevation;
+    header.num_rays = num_rays;
+    header.num_gates = num_gates;
+    header.gate_spacing = gate_spacing;
+    header.first_gate = first_gate;
+    header.qmin = qmin;
+    header.qmax = qmax;
+    SweepPayload payload;
+    payload.bitmask = bitmask;
+    payload.values = values;
+    payload.rf_bitmask = rf_bitmask;
+    payload.storage_bits = storage_bits;
+    payload.native16 = native16;
+    const std::vector<uint8_t> uncompressed = EncodeSweepRda(header, payload);
 
     auto compressed = sci::core::ZlibUtils::gzip_compress(uncompressed.data(), uncompressed.size());
     if (compressed.empty()) return false;

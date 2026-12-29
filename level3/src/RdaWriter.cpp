@@ -177,6 +177,16 @@ bool RdaWriter::Write(const std::string& filename, const RadarFrame& frame,
 }
 
 bool RdaWriter::WriteFeature(const std::string& filename, const FeatureFrame& frame) {
+    const std::vector<uint8_t> full_buffer = EncodeFeature(frame);
+    gzFile file = gzopen(filename.c_str(), "wb");
+    if (!file) return false;
+    const int written = gzwrite(file, full_buffer.data(),
+                                static_cast<unsigned int>(full_buffer.size()));
+    const bool closed = gzclose(file) == Z_OK;  // flush errors surface here
+    return closed && written == static_cast<int>(full_buffer.size());
+}
+
+std::vector<uint8_t> RdaWriter::EncodeFeature(const FeatureFrame& frame) {
     using json = nlohmann::json;
 
     // "p" is the product (storage category, e.g. "mesocyclone") as in every
@@ -226,13 +236,7 @@ bool RdaWriter::WriteFeature(const std::string& filename, const FeatureFrame& fr
     std::memcpy(full_buffer.data() + 4, metadata_text.data(), metadata_size);
     std::memcpy(full_buffer.data() + 4 + metadata_size, &payload_size, 4);
     std::memcpy(full_buffer.data() + 8 + metadata_size, payload_text.data(), payload_size);
-
-    gzFile file = gzopen(filename.c_str(), "wb");
-    if (!file) return false;
-    const int written = gzwrite(file, full_buffer.data(),
-                                static_cast<unsigned int>(full_buffer.size()));
-    const bool closed = gzclose(file) == Z_OK;  // flush errors surface here
-    return closed && written == static_cast<int>(full_buffer.size());
+    return full_buffer;
 }
 
 std::string RdaWriter::CreateMetadataJson(const RadarFrame& frame, uint32_t valid_count,
