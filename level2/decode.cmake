@@ -22,6 +22,7 @@ add_library(sci_l2_decode STATIC
     ${_sci_l2_dir}/src/VolumetricGenerator.cpp
     ${_sci_l2_dir}/src/DecompressionUtils.cpp
     ${_sci_l2_dir}/src/FrameEncoder.cpp
+    ${_sci_l2_dir}/src/StreamingVolume.cpp
 )
 add_library(sci::l2_decode ALIAS sci_l2_decode)
 target_compile_features(sci_l2_decode PUBLIC cxx_std_17)

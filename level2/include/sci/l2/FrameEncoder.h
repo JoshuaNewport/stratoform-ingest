@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,7 @@ struct FrameWriteResult {
 struct RdaGrid {
     bool volume = false;
     float tilt = 0.0f;                         // tilt frames
+    int sweep_index = -1;                      // tilt frames: the sweep gridded
     const std::vector<float>* tilts = nullptr; // volume frames: every tilt, ascending
     uint16_t num_rays = 0;
     uint16_t num_gates = 0;
@@ -55,10 +57,42 @@ struct RdaGrid {
  * - Values are stored 16-bit with qmin/qmax in the metadata.
  * The sink returns true when it kept the frame; that is what is counted.
  */
+// Dealiased velocity sweeps by sweep index, so a sweep published early (one
+// tilt as soon as it is complete) is not dealiased again for the volume.
+using DealiasCache = std::map<int, RadarFrame::Sweep>;
+
+struct RdaBuildOptions {
+    // Called before a tilt frame is packed: return false to skip it (it was
+    // already written from the same sweep). The volume still includes it.
+    std::function<bool(float tilt, int sweep_index)> want_tilt;
+    DealiasCache* dealias_cache = nullptr;
+};
+
 FrameWriteResult build_rda_grids(const RadarFrame& frame, const std::string& product,
                                  bool tilts, bool volume,
                                  const std::function<bool(const RdaGrid&)>& sink,
-                                 const std::function<bool()>& should_stop = {});
+                                 const std::function<bool()>& should_stop = {},
+                                 const RdaBuildOptions& options = {});
+
+// Index of the sweep build_rda_grids grids for `tilt`, or -1.
+int select_sweep(const RadarFrame& frame, float tilt);
+
+/**
+ * Grid one sweep as the tilt frame `tilt`: the same frame build_rda_grids
+ * writes when it picks this sweep for that tilt. Used to publish each tilt
+ * of a real-time volume as soon as its sweep is complete. Returns what the
+ * sink returned (false when the sweep cannot be gridded).
+ */
+bool build_rda_tilt(const RadarFrame& frame, const std::string& product, int sweep_index, float tilt,
+                    const std::function<bool(const RdaGrid&)>& sink, DealiasCache* dealias_cache = nullptr);
+
+// Pack a grid of 16-bit levels (0 = no data) as RDA stores it: MSB-first
+// presence bitmask plus little-endian values of the set cells, in order.
+void pack_rda_grid(const std::vector<uint16_t>& grid, std::vector<uint8_t>& bitmask,
+                   std::vector<uint8_t>& values);
+
+// The name a tilt frame is published under ("0.5" for 0.527 degrees).
+std::string rda_tilt_name(float tilt);
 
 // Uncompressed RDA bytes: [u32 metadata size][JSON metadata][bitmask][values].
 // Files on disk hold these gzipped.
