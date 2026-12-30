@@ -21,6 +21,22 @@ CREATE TABLE levelii_frames (
 );
 ```
 
+Low rescans (SAILS, MESO-SAILS, MRLE) are in a table of their own, so the
+newest timestamp in `levelii_frames` is always the newest scan:
+
+```sql
+CREATE TABLE levelii_rescans (
+    station TEXT,
+    product_name TEXT,
+    timestamp TEXT,           -- when the rescan began (YYYYMMDD_HHMMSS UTC)
+    filename TEXT,            -- e.g. 0.5.RDA
+    scan TEXT,                -- timestamp of the scan it is from
+    PRIMARY KEY (station, product_name, timestamp, filename)
+);
+```
+
+The files are laid out like any tilt: `STATION/PRODUCT/<rescan timestamp>/0.5.RDA`.
+
 ## Indexes
 
 To ensure high performance for common lookups, the following indexes are maintained:

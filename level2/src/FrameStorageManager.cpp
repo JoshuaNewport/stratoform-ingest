@@ -216,13 +216,16 @@ bool FrameStorageManager::save_frame_bitmask(const std::string& station, const s
 
 bool FrameStorageManager::save_encoded_frame(const std::string& station, const std::string& product,
                                              const std::string& timestamp, const std::string& name,
-                                             const std::vector<uint8_t>& payload, bool update_index_row) {
+                                             const std::vector<uint8_t>& payload, const std::string& rescan_of) {
     const std::string dir = base_path_ + "/" + station + "/" + product + "/" + timestamp;
     if (!ensure_directory_exists(dir)) return false;
     const auto compressed = sci::core::ZlibUtils::gzip_compress(payload.data(), payload.size(), gzip_level_.load());
     if (compressed.empty()) return false;
     const std::string filename = name + ".RDA";
     const std::string file_path = dir + "/" + filename;
+    // Indexed first: cleanup counts a folder it does not know as a rescan
+    // as a scan of its own.
+    if (!rescan_of.empty() && !db_->insert_rescan(station, product, timestamp, filename, rescan_of)) return false;
     std::error_code ec;
     const bool existed = fs::exists(file_path, ec);
     const size_t old_size = existed ? static_cast<size_t>(fs::file_size(file_path, ec)) : 0;
@@ -236,7 +239,7 @@ bool FrameStorageManager::save_encoded_frame(const std::string& station, const s
         if (!existed) total_frame_count_++;
         total_disk_usage_ += (compressed.size() - old_size);
     }
-    if (update_index_row) db_->insert_frame("levelii_frames", station, 0, product, timestamp, filename);
+    if (rescan_of.empty()) db_->insert_frame("levelii_frames", station, 0, product, timestamp, filename);
     return true;
 }
 
@@ -245,9 +248,12 @@ bool FrameStorageManager::remove_frame_file(const std::string& station, const st
     const std::string filename = name + ".RDA";
     const std::string file_path = base_path_ + "/" + station + "/" + product + "/" + timestamp + "/" + filename;
     db_->delete_record("levelii_frames", station, product, timestamp, filename);
+    db_->delete_record("levelii_rescans", station, product, timestamp, filename);
     std::error_code ec;
     const size_t old_size = fs::exists(file_path, ec) ? static_cast<size_t>(fs::file_size(file_path, ec)) : 0;
     if (!fs::remove(file_path, ec)) return false;
+    // An empty folder would count as a scan in cleanup_old_frames().
+    fs::remove(fs::path(file_path).parent_path(), ec);
     std::lock_guard<std::mutex> lock(stats_mutex_);
     total_frame_count_--;
     total_disk_usage_ -= std::min<size_t>(old_size, total_disk_usage_.load());
@@ -482,11 +488,33 @@ void FrameStorageManager::cleanup_old_frames(int max_frames_per_station, int max
             }
         }
 
+        // product/timestamp of each low rescan -> the scan it is from.
+        std::unordered_map<std::string, std::string> rescans;
+        for (const auto& row : db_->query("SELECT DISTINCT product_name, timestamp, scan FROM levelii_rescans "
+                                          "WHERE station = '" + station + "';")) {
+            rescans[row["product_name"].get<std::string>() + "/" + row["timestamp"].get<std::string>()] =
+                row["scan"].get<std::string>();
+        }
+
         for (auto& [prod, timestamps] : products) {
-            std::sort(timestamps.rbegin(), timestamps.rend());  // newest first
-            for (size_t i = 0; i < timestamps.size(); ++i) {
-                const std::string& ts = timestamps[i];
-                const bool tooMany = i >= static_cast<size_t>(max_frames_per_station);
+            // Newest first, a rescan right after its scan.
+            auto scan_of = [&, product = prod](const std::string& ts) -> const std::string& {
+                const auto it = rescans.find(product + "/" + ts);
+                return it == rescans.end() ? ts : it->second;
+            };
+            std::sort(timestamps.begin(), timestamps.end(), [&](const std::string& a, const std::string& b) {
+                const std::string& sa = scan_of(a);
+                const std::string& sb = scan_of(b);
+                return sa != sb ? sa > sb : a < b;
+            });
+            size_t scans = 0;
+            std::string scan;
+            for (const std::string& ts : timestamps) {
+                if (scan_of(ts) != scan) {
+                    scan = scan_of(ts);
+                    ++scans;
+                }
+                const bool tooMany = scans > static_cast<size_t>(max_frames_per_station);
                 const bool tooOld = !cutoff.empty() && sci::core::is_frame_stamp(ts) && ts < cutoff;
                 if (!tooMany && !tooOld) continue;
                 const fs::path ts_dir = station_entry.path() / prod / ts;
@@ -502,6 +530,7 @@ void FrameStorageManager::cleanup_old_frames(int max_frames_per_station, int max
                 }
                 fs::remove_all(ts_dir, ec);
                 db_->delete_frame("levelii_frames", station, prod, ts);
+                db_->delete_frame("levelii_rescans", station, prod, ts);
                 {
                     std::lock_guard<std::mutex> lock(stats_mutex_);
                     total_disk_usage_ -= removed_usage;

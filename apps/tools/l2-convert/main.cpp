@@ -96,7 +96,6 @@ int main(int argc, char** argv) {
                   << (result.volume ? " + volume" : "") << std::endl;
         if (result.tilts == 0) ++failures;
     }
-    for (const auto& product : products) storage.update_index(station, product);
     std::cout << "Wrote " << out_dir << "/" << station << "/<product>/" << timestamp << "/" << std::endl;
     return failures == 0 ? 0 : 1;
 }

@@ -216,7 +216,9 @@ void BackgroundFrameFetcher::write_streamed_frames(const std::string& station, C
     const std::string ts = to_timestamp(st.volume_time);
     size_t written = 0;
     for (auto& f : st.stream->take_frames()) {
-        if (storage_->save_encoded_frame(station, f.product, ts, f.name, f.payload)) {
+        const bool rescan = !f.rescan_time.empty();
+        if (storage_->save_encoded_frame(station, f.product, rescan ? f.rescan_time : ts, f.name, f.payload,
+                                         rescan ? ts : std::string())) {
             ++written;
         } else {
             std::cerr << "[L2 chunks] " << station << " " << ts << ": writing " << f.product << "/" << f.name
@@ -224,8 +226,8 @@ void BackgroundFrameFetcher::write_streamed_frames(const std::string& station, C
             frames_failed_.fetch_add(1);
         }
     }
-    for (const auto& [product, name] : st.stream->take_stale_tilts()) {
-        storage_->remove_frame_file(station, product, ts, name);
+    for (const auto& f : st.stream->take_stale_tilts()) {
+        storage_->remove_frame_file(station, f.product, f.rescan_time.empty() ? ts : f.rescan_time, f.name);
     }
     if (written == 0) return;
     frames_fetched_.fetch_add(written);

@@ -261,11 +261,14 @@ void Level2StreamParser::parse_messages(const uint8_t* data, size_t size, bool f
                 current_sweep_idx_++;
                 current_sweep_elevation_ = elevation;
                 current_elev_num_ = static_cast<uint8_t>(elev_num);
+                const std::string start_time =
+                    format_timestamp(read_be<uint16_t>(payload_ptr + 4), read_be<uint32_t>(payload_ptr));
                 for (auto& pair : frames_) {
                     RadarFrame::Sweep sweep;
                     sweep.index = current_sweep_idx_;
                     sweep.elevation_deg = elevation;
                     sweep.elevation_num = static_cast<uint8_t>(elev_num);
+                    sweep.start_time = start_time;
                     pair.second->sweeps.push_back(std::move(sweep));
                 }
             }
@@ -364,11 +367,15 @@ void Level2StreamParser::parse_messages(const uint8_t* data, size_t size, bool f
                 current_sweep_idx_++;
                 current_elev_num_ = elev_num;
                 current_sweep_elevation_ = elevation;
+                const std::string start_time =
+                    format_timestamp(read_be<uint16_t>(reinterpret_cast<const uint8_t*>(&m31->collection_date)),
+                                     read_be<uint32_t>(reinterpret_cast<const uint8_t*>(&m31->collection_time)));
                 if (radial_status == nexrad::STATUS_START_VOLUME) segmenter_->clear();
                 for (auto& pair : frames_) {
                     RadarFrame::Sweep sweep;
                     sweep.index = current_sweep_idx_;
                     sweep.elevation_num = elev_num;
+                    sweep.start_time = start_time;
                     sweep.elevation_deg = elevation;
                     // No reservation here: a cut carries only some moments
                     // (surveillance: REF/ZDR/PHI/RHO, Doppler: VEL/SW), and

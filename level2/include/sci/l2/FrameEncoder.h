@@ -38,6 +38,7 @@ struct FrameWriteResult {
 struct RdaGrid {
     bool volume = false;
     float tilt = 0.0f;                         // tilt frames
+    std::string rescan_time;                   // low rescans: when the cut began; else empty
     int sweep_index = -1;                      // tilt frames: the sweep gridded
     const std::vector<float>* tilts = nullptr; // volume frames: every tilt, ascending
     uint16_t num_rays = 0;
@@ -66,6 +67,10 @@ struct RdaBuildOptions {
     // already written from the same sweep). The volume still includes it.
     std::function<bool(float tilt, int sweep_index)> want_tilt;
     DealiasCache* dealias_cache = nullptr;
+    // Write the low rescans (SAILS, MESO-SAILS, MRLE) as tilt frames of
+    // their own, with RdaGrid::rescan_time set, instead of leaving them out.
+    // A tilt frame is then never a rescan. The volume frame is the same.
+    bool rescans = false;
 };
 
 FrameWriteResult build_rda_grids(const RadarFrame& frame, const std::string& product,
@@ -73,6 +78,22 @@ FrameWriteResult build_rda_grids(const RadarFrame& frame, const std::string& pro
                                  const std::function<bool(const RdaGrid&)>& sink,
                                  const std::function<bool()>& should_stop = {},
                                  const RdaBuildOptions& options = {});
+
+// The tilt frames of a volume when rescans are written on their own.
+struct TiltPick {
+    float tilt = 0.0f;
+    int sweep = -1;         // the sweep to grid
+    int rescan_start = -1;  // first sweep of the rescan's cut; -1 for the scan's own tilts
+};
+
+/**
+ * `angles`: median angle of each sweep, in scan order. `gates`: gates of the
+ * moment in a sweep. A rescan is a cut the antenna came back down to after
+ * scanning it earlier in the volume. Sweeps in a row at one angle (a split
+ * cut) are one cut. Calling this with the first sweeps of a volume gives the
+ * same rescans as calling it with all of them.
+ */
+std::vector<TiltPick> pick_tilts(const std::vector<float>& angles, const std::function<size_t(size_t)>& gates);
 
 // Index of the sweep build_rda_grids grids for `tilt`, or -1.
 int select_sweep(const RadarFrame& frame, float tilt);
