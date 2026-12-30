@@ -12,12 +12,13 @@
 | bzip2 | L2, L3 | `libbz2-dev` |
 | SQLite 3 | L2, L3, MRMS | `libsqlite3-dev` |
 | nlohmann/json | L2, L3 | `nlohmann-json3-dev` |
+| OpenSSL | AWS SDK | `libssl-dev` |
 | AWS SDK for C++ (`s3`, `core`; L3 also `sqs`) | L2, L3 | build from source, below |
 | ecCodes (optional) | MRMS | `libeccodes-dev` |
 
 ```bash
-sudo apt-get install build-essential cmake libcurl4-openssl-dev libbz2-dev \
-    zlib1g-dev libsqlite3-dev nlohmann-json3-dev libeccodes-dev
+sudo apt-get install build-essential cmake libcurl4-openssl-dev libssl-dev \
+    libbz2-dev zlib1g-dev libsqlite3-dev nlohmann-json3-dev libeccodes-dev
 ```
 
 ### AWS SDK for C++
@@ -78,3 +79,10 @@ build/release/tests/   test executables (with ENABLE_TESTING=ON)
 
 Release builds default to `-O3 -DNDEBUG`; tests are always compiled without
 `NDEBUG` so their `assert`s run.
+
+## Checks on GitHub
+
+[`checks.yml`](../.github/workflows/checks.yml) runs on every pull request and
+on `main`: the `dev` and `asan` presets with all tests, and the feeds daemon's
+Python tests. It uses Ubuntu 24.04 (GCC 13), so it also shows when something
+only builds with a newer compiler. No test needs the network.

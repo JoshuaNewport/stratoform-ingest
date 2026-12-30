@@ -5,7 +5,7 @@
 // right tilts, ranges, values and Nyquist, and that sci_l2_decode alone
 // encodes its RDA frames. Links sci_l2_decode only, which also checks that
 // the library is self-contained.
-#include <sys/resource.h>
+#include "../../address_space_limit.h"
 #include <zlib.h>
 
 #include <cassert>
@@ -159,8 +159,7 @@ int main() {
     // hundreds of millions of cells (found by fuzzing: 24 GB). Run it under
     // a 512 MB address-space limit.
     {
-        struct rlimit lim{size_t(512) << 20, size_t(512) << 20};
-        setrlimit(RLIMIT_AS, &lim);
+        sci_test::limitAddressSpace(size_t(512) << 20);
         auto bad = parse_nexrad_level2_multi(buildVolume(true), "KTLX", "t", {"velocity"}, nullptr, false);
         assert(bad.size() == 1);
         auto rda = encode_rda_frames(*bad.at("velocity"), "KTLX", "velocity", "t", true, false);
