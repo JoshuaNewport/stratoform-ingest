@@ -1,0 +1,117 @@
+# Builds every daemon and runs all tests on each pull request and on main.
+# Actions are free for this repository because it is public.
+#
+#   dev    normal build with the unit and integration tests
+#   asan   the same tests with AddressSanitizer and UBSan
+#   feeds  tests of the Python feeds daemon
+#
+# No test needs the network or live NOAA data. The AWS SDK for C++ is not
+# packaged by Ubuntu, so the first run builds it (docs/BUILD.md); later runs
+# take it from the cache.
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  AWS_SDK_VERSION: "1.11.672"
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.preset }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # A fixed -march for dev: "native" would differ between GitHub's
+        # machines. The asan preset sets none.
+        include:
+          - preset: dev
+            march: x86-64-v3
+          - preset: asan
+            march: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ccache ninja-build libcurl4-openssl-dev libssl-dev libbz2-dev \
+            zlib1g-dev libsqlite3-dev nlohmann-json3-dev libeccodes-dev
+
+      - name: AWS SDK cache
+        id: aws-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/aws-sdk-cpp
+          key: aws-sdk-${{ env.AWS_SDK_VERSION }}-ubuntu-24.04-v1
+
+      - name: Build the AWS SDK
+        if: steps.aws-sdk.outputs.cache-hit != 'true'
+        run: |
+          src="$RUNNER_TEMP/aws-sdk-cpp"
+          git clone --quiet --depth 1 --branch "$AWS_SDK_VERSION" \
+            --recurse-submodules --shallow-submodules \
+            https://github.com/aws/aws-sdk-cpp.git "$src"
+          cmake -S "$src" -B "$src/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_ONLY="s3;sqs;core" -DBUILD_SHARED_LIBS=ON -DENABLE_TESTING=OFF \
+            -DCMAKE_INSTALL_PREFIX="$HOME/.local/aws-sdk-cpp"
+          cmake --build "$src/build"
+          cmake --install "$src/build"
+
+      - name: Compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.preset }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-${{ matrix.preset }}-
+
+      - name: Configure
+        run: |
+          cmake --preset ${{ matrix.preset }} -G Ninja \
+            -DSCI_MARCH="${{ matrix.march }}" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        run: |
+          ccache --max-size 1G --zero-stats
+          cmake --build --preset ${{ matrix.preset }}
+          ccache --show-stats
+
+      # MRMS and models are left out of the build without an error when ecCodes
+      # is not found.
+      - name: Every daemon was built
+        run: |
+          cd build/${{ matrix.preset }}/bin
+          ls -l stratoform-l2 stratoform-l3 stratoform-mrms stratoform-models \
+            stratoform-feeds l2-convert l3-convert
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }} -j"$(nproc)"
+
+  feeds:
+    name: Feeds daemon tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gdal python3-numpy python3-netcdf4 python3-shapely
+
+      - name: Test
+        run: /usr/bin/python3 -m unittest discover -s feeds/tests

@@ -11,7 +11,7 @@
 #include "sci/l3/LevelIII_Parser.h"
 
 #include <bzlib.h>
-#include <sys/resource.h>
+#include "../address_space_limit.h"
 #include <unistd.h>
 
 #include <cassert>
@@ -79,8 +79,7 @@ int main(int argc, char** argv) {
     alarm(30);
     // 768 MB of address space: enough for the test, far below the
     // gigabytes an unchecked header length asks for.
-    const rlimit cap{768u << 20, 768u << 20};
-    setrlimit(RLIMIT_AS, &cap);
+    sci_test::limitAddressSpace(size_t(768) << 20);
 
     std::vector<uint8_t> payload(200000);
     uint32_t x = 7;
