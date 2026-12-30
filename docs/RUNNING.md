@@ -65,7 +65,7 @@ so a per-folder count would leave each tilt a fraction of the 90.
 
 | Daemon | Count | Age | Also removed |
 | --- | --- | --- | --- |
-| `stratoform-l2` | `max_frames_per_station` (default 30, at most 90) | `max_frame_age_hours` | empty product and station folders |
+| `stratoform-l2` | `max_frames_per_station` scans (default 30, at most 90), each with its low rescans | `max_frame_age_hours` | empty product and station folders |
 | `stratoform-l3` | `max_frames_per_station` per tilt (default 90, at most 90) | `max_frame_age_hours` | frame folders the index no longer lists, e.g. stations no longer monitored |
 | `stratoform-mrms` | `--max-frames` (default 90), fewer for slow products | `--max-age-hours` | frame folders the index no longer lists |
 | `stratoform-models` | HRRR: `--keep-runs` (default 3 runs) plus the newest 00/06/12/18z 48 h run; GFS, RRFS, GEFS: the newest run(s), plus the one before until the newest is complete | - | run folders outside the kept runs, temp files over an hour old |
@@ -110,10 +110,9 @@ Sources:
   chunk within seconds. A volume that cannot be read whole (a missing or bad
   chunk, or no chunk for 15 minutes) is logged and given up, and the archive
   bucket backstop reprocesses it once its archive file is three minutes old.
-  A tilt is never written from a partial sweep. When a later sweep of the
-  same tilt (a SAILS repeat with more gates) replaces it, the tilt is
-  written again at the end of the volume, so the files always match what the
-  archive path writes for the same volume.
+  A tilt is never written from a partial sweep. Low rescans (SAILS) are
+  written the same way, under their own start time. The files always match
+  what the archive path writes for the same volume.
 - `archive`: whole volumes from `unidata-nexrad-level2`, which appear only
   when the scan is over (4-11 minutes after it starts).
 

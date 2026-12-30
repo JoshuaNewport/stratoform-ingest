@@ -16,17 +16,6 @@ namespace {
 
 constexpr size_t kVolumeHeaderSize = 24;
 
-// Chain sweep angles into tilts as Level2StreamParser::finish does: sorted,
-// a new tilt where the gap to the previous tilt start exceeds kTiltMatchDeg.
-std::vector<float> tilt_starts(std::vector<float> angles) {
-    std::sort(angles.begin(), angles.end());
-    std::vector<float> tilts;
-    for (float a : angles) {
-        if (tilts.empty() || a - tilts.back() > kTiltMatchDeg) tilts.push_back(a);
-    }
-    return tilts;
-}
-
 std::vector<uint8_t> deflate_fast(const std::vector<uint8_t>& in) {
     uLongf len = compressBound(static_cast<uLong>(in.size()));
     std::vector<uint8_t> out(len);
@@ -127,10 +116,10 @@ void StreamingVolume::process_complete_sweeps() {
     }
 }
 
-int StreamingVolume::select(const ProductState& state, float tilt, size_t sweep_limit) const {
+int StreamingVolume::select(const ProductState& state, float tilt) const {
     // Same rule as select_sweep() in FrameEncoder.cpp, on the gate counts
     // kept for each sweep.
-    const size_t limit = std::min(sweep_limit, sweep_elevations_.size());
+    const size_t limit = sweep_elevations_.size();
     auto count_of = [&](size_t si) -> size_t {
         auto it = state.grids.find(static_cast<int>(si));
         return it == state.grids.end() ? 0 : it->second.bin_count;
@@ -148,7 +137,8 @@ int StreamingVolume::select(const ProductState& state, float tilt, size_t sweep_
 }
 
 StreamedFrame StreamingVolume::tilt_frame(const std::string& product, const RadarFrame& frame,
-                                          const PackedSweep& grid, float tilt, int sweep_index) {
+                                          const PackedSweep& grid, float tilt, int sweep_index,
+                                          const std::string& rescan_time) {
     const auto params = get_quant_params(product);
     const std::vector<uint8_t> bitmask = grid.bitmask();
     RdaGrid g;
@@ -163,31 +153,44 @@ StreamedFrame StreamingVolume::tilt_frame(const std::string& product, const Rada
     g.encoding = ValueEncoding{16, params.value_min, params.value_max};
     StreamedFrame out;
     out.product = product;
+    out.rescan_time = rescan_time;
     out.name = rda_tilt_name(tilt);
-    out.payload = encode_rda_payload(g, station_, product, timestamp_, frame.dualpol_meta);
+    out.payload = encode_rda_payload(g, station_, product, rescan_time.empty() ? timestamp_ : rescan_time,
+                                     frame.dualpol_meta);
     return out;
 }
 
-void StreamingVolume::publish_ready_tilts(const std::string& product, ProductState& state, const RadarFrame& frame) {
-    if (frame.ngates <= 0 || frame.gate_spacing_meters <= 0) return;
-    // Tilts of the sweeps complete so far, each with the sweep build_rda_grids
-    // would pick among them. A later name collision overwrites, as on disk.
-    std::map<std::string, std::pair<float, int>> chosen;
-    for (float tilt : tilt_starts(sweep_elevations_)) {
-        const int best = select(state, tilt, sweep_elevations_.size());
-        if (best >= 0) chosen[rda_tilt_name(tilt)] = {tilt, best};
+std::set<std::pair<std::string, std::string>> StreamingVolume::publish_ready_tilts(
+    const std::string& product, ProductState& state, const RadarFrame& frame) {
+    std::set<std::pair<std::string, std::string>> names;
+    if (frame.ngates <= 0 || frame.gate_spacing_meters <= 0) return names;
+    // The frames build_rda_grids would give for the sweeps complete so far.
+    // A later name collision overwrites, as on disk.
+    std::map<std::pair<std::string, std::string>, TiltPick> chosen;
+    for (const TiltPick& pick : pick_tilts(sweep_elevations_, [&](size_t i) {
+             const auto it = state.grids.find(static_cast<int>(i));
+             return it == state.grids.end() ? size_t{0} : it->second.bin_count;
+         })) {
+        std::string time;
+        if (pick.rescan_start >= 0) {
+            time = frame.sweeps[static_cast<size_t>(pick.rescan_start)].start_time;
+            if (time.empty()) continue;  // no usable time in the data
+        }
+        chosen[{time, rda_tilt_name(pick.tilt)}] = pick;
     }
-    for (const auto& [name, pick] : chosen) {
-        Published& pub = state.published[name];
-        if (pub.sweep_index == pick.second && pub.sys_diff_refl == frame.dualpol_meta.sys_diff_refl &&
+    for (const auto& [key, pick] : chosen) {
+        names.insert(key);
+        Published& pub = state.published[key];
+        if (pub.sweep_index == pick.sweep && pub.sys_diff_refl == frame.dualpol_meta.sys_diff_refl &&
             pub.sys_diff_phase == frame.dualpol_meta.sys_diff_phase) {
             continue;
         }
-        ready_.push_back(tilt_frame(product, frame, state.grids.at(pick.second), pick.first, pick.second));
-        pub.sweep_index = pick.second;
+        ready_.push_back(tilt_frame(product, frame, state.grids.at(pick.sweep), pick.tilt, pick.sweep, key.first));
+        pub.sweep_index = pick.sweep;
         pub.sys_diff_refl = frame.dualpol_meta.sys_diff_refl;
         pub.sys_diff_phase = frame.dualpol_meta.sys_diff_phase;
     }
+    return names;
 }
 
 void StreamingVolume::finish_volume() {
@@ -198,7 +201,7 @@ void StreamingVolume::finish_volume() {
     for (const auto& product : products_) {
         ProductState& state = state_[product];
         auto fit = finished_frames_.find(product);
-        std::set<std::string> final_names;
+        std::set<std::pair<std::string, std::string>> final_names;
         if (fit != finished_frames_.end() && fit->second && !fit->second->available_tilts.empty()) {
             const RadarFrame& frame = *fit->second;
             std::vector<float> sorted_tilts = frame.available_tilts;
@@ -207,15 +210,13 @@ void StreamingVolume::finish_volume() {
             const uint16_t vol_num_gates = static_cast<uint16_t>(frame.ngates);
             const size_t total = static_cast<size_t>(sorted_tilts.size()) * vol_num_rays * vol_num_gates;
             if (vol_num_gates > 0 && frame.gate_spacing_meters > 0 && total <= 100000000) {
-                std::map<std::string, std::pair<float, int>> chosen;
+                if (save_tilts_) final_names = publish_ready_tilts(product, state, frame);
                 std::vector<uint16_t> vol_grid;
                 if (save_volume_) vol_grid.assign(total, 0);
-                for (size_t tilt_idx = 0; tilt_idx < sorted_tilts.size(); ++tilt_idx) {
+                for (size_t tilt_idx = 0; save_volume_ && tilt_idx < sorted_tilts.size(); ++tilt_idx) {
                     const float tilt = sorted_tilts[tilt_idx];
-                    const int best = select(state, tilt, sweep_elevations_.size());
+                    const int best = select(state, tilt);
                     if (best < 0) continue;
-                    chosen[rda_tilt_name(tilt)] = {tilt, best};
-                    if (!save_volume_) continue;
                     // Expand the packed tilt grid into this tilt of the volume
                     // (0.5-degree rays; a 1-degree ray fills two).
                     const PackedSweep& g = state.grids.at(best);
@@ -233,18 +234,6 @@ void StreamingVolume::finish_volume() {
                         for (int k = 0; k < vol_per_ray; ++k) {
                             vol_grid[tilt_base + (ray * vol_per_ray + k) * vol_num_gates + gate] = val;
                         }
-                    }
-                }
-                if (save_tilts_) {
-                    for (const auto& [name, pick] : chosen) {
-                        final_names.insert(name);
-                        auto pub = state.published.find(name);
-                        if (pub != state.published.end() && pub->second.sweep_index == pick.second &&
-                            pub->second.sys_diff_refl == frame.dualpol_meta.sys_diff_refl &&
-                            pub->second.sys_diff_phase == frame.dualpol_meta.sys_diff_phase) {
-                            continue;
-                        }
-                        ready_.push_back(tilt_frame(product, frame, state.grids.at(pick.second), pick.first, pick.second));
                     }
                 }
                 if (save_volume_) {
@@ -273,8 +262,13 @@ void StreamingVolume::finish_volume() {
                 }
             }
         }
-        for (const auto& [name, pub] : state.published) {
-            if (!final_names.count(name)) stale_.emplace_back(product, name);
+        for (const auto& [key, pub] : state.published) {
+            if (final_names.count(key)) continue;
+            StreamedFrame gone;
+            gone.product = product;
+            gone.rescan_time = key.first;
+            gone.name = key.second;
+            stale_.push_back(std::move(gone));
         }
         state.grids.clear();
     }
@@ -288,8 +282,8 @@ std::vector<StreamedFrame> StreamingVolume::take_frames() {
     return out;
 }
 
-std::vector<std::pair<std::string, std::string>> StreamingVolume::take_stale_tilts() {
-    std::vector<std::pair<std::string, std::string>> out;
+std::vector<StreamedFrame> StreamingVolume::take_stale_tilts() {
+    std::vector<StreamedFrame> out;
     out.swap(stale_);
     return out;
 }

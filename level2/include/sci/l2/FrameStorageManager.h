@@ -181,11 +181,14 @@ public:
 
     /**
      * @brief Write an encoded RDA payload (encode_rda_payload) as
-     * NAME.RDA, gzipped at gzip_level(), and index it unless told not to.
+     * NAME.RDA, gzipped at gzip_level(), and index it. A low rescan has its
+     * own start time as `timestamp` and names the scan it is from in
+     * `rescan_of`; it is indexed in levelii_rescans and kept as long as
+     * that scan.
      */
     bool save_encoded_frame(const std::string& station, const std::string& product,
                             const std::string& timestamp, const std::string& name,
-                            const std::vector<uint8_t>& payload, bool update_index_row = true);
+                            const std::vector<uint8_t>& payload, const std::string& rescan_of = {});
 
     // Delete NAME.RDA and its index row.
     bool remove_frame_file(const std::string& station, const std::string& product,
@@ -214,8 +217,8 @@ public:
     ) const;
     
     // Cleanup operations
-    // Keeps the newest max_frames_per_station timestamps of each
-    // station/product and none older than max_age_hours (0 = no age limit),
+    // Keeps the newest max_frames_per_station scans of each station/product,
+    // with their low rescans, and none older than max_age_hours (0 = no age limit),
     // on disk and in the index.
     void cleanup_old_frames(int max_frames_per_station = 30, int max_age_hours = 0);
     

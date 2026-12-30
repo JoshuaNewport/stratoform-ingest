@@ -17,6 +17,8 @@ namespace sci::l2 {
  *
  * - One sweep per tilt (most gates of this moment, earliest on ties), so
  *   split cuts and SAILS repeats are never merged across scan times.
+ * - Low rescans (SAILS, MESO-SAILS, MRLE) are tilt frames under their own
+ *   start time (see FrameStorageManager::save_encoded_frame).
  * - Velocity sweeps are dealiased (region-based, see Dealias.h).
  * - Values are stored 16-bit with qmin/qmax in the metadata.
  */

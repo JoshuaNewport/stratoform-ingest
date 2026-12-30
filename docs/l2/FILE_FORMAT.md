@@ -65,10 +65,15 @@ and 0.00002 for correlation coefficient).
 
 ### 4. Tilts and velocity
 
-- Each tilt file holds one sweep: of the sweeps at that angle, the one with the
+- Each tilt file holds one sweep: of the sweeps of that cut, the one with the
   most data (ties go to the earliest). Sweep angles are the median of their
-  radials, and sweeps within 0.05 deg are one tilt, so split cuts and SAILS
-  repeats share a file name (e.g. `0.5.RDA`).
+  radials, and sweeps within 0.05 deg are one tilt.
+- Low rescans (SAILS, MESO-SAILS, MRLE) are tilt files under the time the
+  rescan began, the same for every moment, as in Level III. They are indexed in
+  `levelii_rescans` (see [DATABASE.md](DATABASE.md)). The angle in the name is
+  the measured one, so a rescan of 0.5 can be `0.4.RDA`.
+- The volume file still has one sweep per tilt, which can be a rescan when
+  that has more data.
 - Velocity is dealiased before it is written (region-based, see
   `level2/include/sci/l2/Dealias.h`), so values can exceed the Nyquist
   velocity. Checked against the RPG's dealiased Level III velocity on a

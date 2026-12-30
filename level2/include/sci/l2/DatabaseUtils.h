@@ -36,6 +36,10 @@ public:
                      const std::string& timestamp,
                      const std::string& filename);
 
+    // A low rescan's frame. `scan` is the timestamp of the volume it is from.
+    bool insert_rescan(const std::string& station, const std::string& product_name, const std::string& timestamp,
+                       const std::string& filename, const std::string& scan);
+
     /**
      * @brief Execute a query and return results as a list of JSON objects
      */

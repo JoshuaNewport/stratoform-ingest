@@ -72,8 +72,8 @@ Level III RDA writer internally.
 - **Level II** moments are stored as 16-bit values at the precision of the
   source data. Velocity is dealiased (region-based); on a tornadic test
   volume it matched the RPG's own dealiased velocity on 99.6-99.9% of gates.
-  Tilts are named by the median angle of each cut (split cuts and SAILS
-  repeats share one tilt).
+  Tilts are named by the median angle of each cut. Low rescans (SAILS) are
+  frames of their own, under their own start time.
 - **MRMS reflectivity** is the MRMS quality-controlled *base reflectivity*
   (`MergedBaseReflectivityQC`): the mosaic of each radar's lowest tilt, so it
   shows what is falling near the ground rather than the column maximum. It is

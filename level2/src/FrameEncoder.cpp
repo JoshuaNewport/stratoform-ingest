@@ -118,6 +118,60 @@ uint16_t grid_sweep(const RadarFrame& frame, const RadarFrame::Sweep& sweep, con
 
 } // namespace
 
+std::vector<TiltPick> pick_tilts(const std::vector<float>& angles, const std::function<size_t(size_t)>& gates) {
+    // Repeats of a cut differ by up to about 0.1 degree; neighbouring cuts
+    // are at least 0.2 apart.
+    constexpr float kSameCutDeg = 0.15f;
+    std::vector<int> rescan(angles.size(), -1);  // first sweep of the rescan's cut
+    float highest = -90.0f;
+    for (size_t i = 0; i < angles.size(); ++i) {
+        if (i > 0 && std::abs(angles[i] - angles[i - 1]) <= kSameCutDeg) {
+            rescan[i] = rescan[i - 1];
+        } else if (angles[i] < highest - kSameCutDeg) {
+            for (size_t j = 0; j < i; ++j) {
+                if (rescan[j] < 0 && std::abs(angles[i] - angles[j]) <= kSameCutDeg) {
+                    rescan[i] = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        highest = std::max(highest, angles[i]);
+    }
+
+    // The earliest sweep with nearly the most gates, among those `in` accepts.
+    auto best_of = [&](const std::function<bool(size_t)>& in) {
+        size_t most = 0;
+        for (size_t i = 0; i < angles.size(); ++i) {
+            if (in(i)) most = std::max(most, gates(i));
+        }
+        for (size_t i = 0; i < angles.size() && most > 0; ++i) {
+            if (in(i) && gates(i) * 10 >= most * 9) return static_cast<int>(i);
+        }
+        return -1;
+    };
+
+    std::vector<float> own;
+    for (size_t i = 0; i < angles.size(); ++i) {
+        if (rescan[i] < 0) own.push_back(angles[i]);
+    }
+    std::sort(own.begin(), own.end());
+    std::vector<TiltPick> picks;
+    float tilt = -90.0f;
+    for (float a : own) {
+        if (a - tilt <= kTiltMatchDeg) continue;
+        tilt = a;
+        const int best = best_of([&](size_t i) { return rescan[i] < 0 && std::abs(angles[i] - tilt) <= kTiltMatchDeg; });
+        if (best >= 0) picks.push_back({tilt, best, -1});
+    }
+    for (size_t start = 0; start < angles.size(); ++start) {
+        const int cut = static_cast<int>(start);
+        if (rescan[start] != cut) continue;
+        const int best = best_of([&](size_t i) { return rescan[i] == cut; });
+        if (best >= 0) picks.push_back({angles[start], best, cut});
+    }
+    return picks;
+}
+
 int select_sweep(const RadarFrame& frame, float tilt) {
     return select_sweep_in(frame, tilt, frame.sweeps.size());
 }
@@ -151,6 +205,30 @@ FrameWriteResult build_rda_grids(const RadarFrame& frame, const std::string& pro
     const auto params = get_quant_params(product);
     const ValueEncoding encoding{16, params.value_min, params.value_max};
     const bool is_velocity = (product == "velocity");
+
+    if (options.rescans && save_tilts) {
+        std::vector<float> angles;
+        for (const auto& s : frame.sweeps) angles.push_back(s.elevation_deg);
+        RdaBuildOptions rest = options;
+        rest.rescans = false;
+        for (const TiltPick& pick : pick_tilts(angles, [&](size_t i) { return frame.sweeps[i].bins.size(); })) {
+            if (is_stopped()) return result;
+            if (options.want_tilt && !options.want_tilt(pick.tilt, pick.sweep)) continue;
+            std::string time;
+            if (pick.rescan_start >= 0) {
+                time = frame.sweeps[static_cast<size_t>(pick.rescan_start)].start_time;
+                if (time.empty()) continue;  // no usable time in the data
+            }
+            const bool kept = build_rda_tilt(frame, product, pick.sweep, pick.tilt, [&](const RdaGrid& g) {
+                RdaGrid timed = g;
+                timed.rescan_time = time;
+                return sink(timed);
+            }, rest.dealias_cache);
+            if (kept) ++result.tilts;
+        }
+        if (save_volume) result.volume = build_rda_grids(frame, product, false, true, sink, should_stop, rest).volume;
+        return result;
+    }
 
     std::vector<uint16_t> vol_grid;
     if (save_volume) vol_grid.assign(total_elements, 0);

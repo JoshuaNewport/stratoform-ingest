@@ -48,6 +48,7 @@ struct RadarFrame {
         float elevation_deg;        // Actual elevation angle
         int ray_count;              // Number of rays in this sweep
         float nyquist_velocity;     // Nyquist velocity for this sweep
+        std::string start_time;     // First radial, YYYYMMDD_HHMMSS UTC (empty if implausible)
         std::vector<float> bins;    // Bins for this specific sweep
         
         Sweep() : index(0), elevation_num(0), elevation_deg(0.0f), ray_count(0), nyquist_velocity(0.0f) {}

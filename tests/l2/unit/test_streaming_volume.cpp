@@ -82,11 +82,22 @@ int main(int argc, char** argv) {
     assert(chunks.size() > 2);
 
     // Archive path.
-    std::map<std::string, std::vector<uint8_t>> expected;  // product/name -> payload
+    std::map<std::string, std::vector<uint8_t>> expected;  // product/rescan time/name -> payload
+    size_t rescans = 0;
     auto frames = parse_nexrad_level2_multi(file, station, timestamp, kProducts, nullptr, false);
     for (const auto& p : kProducts) {
-        for (auto& f : encode_rda_frames(*frames.at(p), station, p, timestamp, true, true)) {
-            expected[p + "/" + (f.volume ? std::string("volumetric") : rda_tilt_name(f.tilt))] = std::move(f.rda);
+        const RadarFrame& frame = *frames.at(p);
+        RdaBuildOptions options;
+        options.rescans = true;
+        build_rda_grids(frame, p, true, true, [&](const RdaGrid& g) {
+            if (!g.rescan_time.empty()) ++rescans;
+            expected[p + "/" + g.rescan_time + "/" + (g.volume ? std::string("volumetric") : rda_tilt_name(g.tilt))] =
+                encode_rda_payload(g, station, p, g.rescan_time.empty() ? timestamp : g.rescan_time, frame.dualpol_meta);
+            return true;
+        }, {}, options);
+        // Writing the rescans leaves the volume frame as it was.
+        for (const auto& f : encode_rda_frames(frame, station, p, timestamp, false, true)) {
+            assert(expected.at(p + "//volumetric") == f.rda);
         }
     }
 
@@ -107,9 +118,9 @@ int main(int argc, char** argv) {
                     assert(!f.volume);
                     if (first_tilt_chunk < 0) first_tilt_chunk = static_cast<int>(i);
                 }
-                got[f.product + "/" + f.name] = std::move(f.payload);
+                got[f.product + "/" + f.rescan_time + "/" + f.name] = std::move(f.payload);
             }
-            for (const auto& [product, name] : vol.take_stale_tilts()) got.erase(product + "/" + name);
+            for (const auto& f : vol.take_stale_tilts()) got.erase(f.product + "/" + f.rescan_time + "/" + f.name);
         }
         assert(vol.finished() && !vol.failed());
         assert(vol.memory_bytes() == 0);
@@ -125,7 +136,7 @@ int main(int argc, char** argv) {
             }
         }
         assert(early > 0);
-        std::cout << "threads " << threads << ": " << expected.size() << " frames identical; " << early
+        std::cout << "threads " << threads << ": " << expected.size() << " frames identical, " << rescans << " of rescans; " << early
                   << " tilt frames before the last of " << chunks.size() << " chunks (first after chunk "
                   << first_tilt_chunk + 1 << ")\n";
     }

@@ -39,6 +39,16 @@ void SQLiteDatabase::initialize_schema() {
         "    filename TEXT,"
         "    PRIMARY KEY (station, product_name, timestamp, filename)"
         ");"
+        // Low rescans, apart from the scans they belong to: readers of
+        // levelii_frames take its newest timestamp for the newest scan.
+        "CREATE TABLE IF NOT EXISTS levelii_rescans ("
+        "    station TEXT,"
+        "    product_name TEXT,"
+        "    timestamp TEXT,"
+        "    filename TEXT,"
+        "    scan TEXT,"
+        "    PRIMARY KEY (station, product_name, timestamp, filename)"
+        ");"
         "CREATE INDEX IF NOT EXISTS idx_levelii_station_product ON levelii_frames (station, product_name);"
         "CREATE INDEX IF NOT EXISTS idx_levelii_timestamp ON levelii_frames (timestamp);";
 
@@ -92,6 +102,27 @@ bool SQLiteDatabase::insert_frame(const std::string& table,
 
     sqlite3_finalize(stmt);
     return true;
+}
+
+bool SQLiteDatabase::insert_rescan(const std::string& station, const std::string& product_name,
+                                   const std::string& timestamp, const std::string& filename,
+                                   const std::string& scan) {
+    std::lock_guard<std::mutex> lock(db_mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "INSERT OR REPLACE INTO levelii_rescans "
+                                "(station, product_name, timestamp, filename, scan) VALUES (?, ?, ?, ?, ?);",
+                           -1, &stmt, nullptr) != SQLITE_OK) {
+        std::cerr << "Failed to prepare statement: " << sqlite3_errmsg(db_) << std::endl;
+        return false;
+    }
+    int column = 0;
+    for (const std::string* value : {&station, &product_name, &timestamp, &filename, &scan}) {
+        sqlite3_bind_text(stmt, ++column, value->c_str(), -1, SQLITE_TRANSIENT);
+    }
+    const int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) std::cerr << "Execution failed: " << sqlite3_errmsg(db_) << std::endl;
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
 }
 
 nlohmann::json SQLiteDatabase::query(const std::string& sql) {
