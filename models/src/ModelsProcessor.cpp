@@ -1,15 +1,15 @@
-// NWP model -> .RDA grid processor (stratoform-models): HRRR, GFS, RRFS and
-// the GEFS ensemble mean and spread.
+// NWP model -> .RDA grid processor (stratoform-models): the engine, and the
+// tables of the HRRR, GFS, RRFS and GEFS. ModelSuite.cpp has the other models.
 //
 // For every forecast hour of the newest runs this reads only the GRIB2
-// messages it needs (byte ranges found through the .idx inventory) from the
-// NOAA Open Data bucket of the model, with NOMADS as fallback, derives the
-// display products, maps them onto a regular latitude/longitude grid (HRRR,
-// RRFS: from their Lambert conformal grids; GFS, GEFS: cut from their global
-// latitude/longitude grids)
+// messages it needs (byte ranges found through the published inventory) from
+// the model's public bucket, with NOMADS as fallback, or from a public web
+// server, derives the display products, maps them from the model's own grid
+// onto a regular latitude/longitude grid
 // and writes one Cartesian ("f":"g") .RDA frame per product and hour with
 // the Level III RDA writer, exactly as stratoform-mrms writes its grids.
-// Nothing else is kept on disk. Each model runs in its own thread.
+// Nothing else is kept on disk. Each model runs in its own thread; the hours
+// they work on at the same time are limited (HourGate).
 //
 // Layout under the data directory (default <data root>/models):
 //
@@ -17,14 +17,19 @@
 //   HRRR/<product>/<run YYYYMMDD_HH0000>/fFF.RDA
 //   GFS/<product>/<run>/fFFF.RDA
 //   RRFS/<product>/<run>/fFFF.RDA
-//   GEFS/<product>/<run>/fFFF.RDA
+//   GEFS/<product>/<run>/fFFF.RDA        and so on for each model
 //
-// One index row per frame: station = model ("HRRR", "GFS", "RRFS", "GEFS"),
+// One index row per frame: station = model ("HRRR", "GFS", "NBM", ...),
 // product_name = product id, timestamp = run time, filename = fFF.RDA. The
 // frame's own "t" is the valid time. Values are stored 8- or 16-bit in
 // display units (see the product tables).
 
+#include "ModelTypes.h"
+
 #include "sci/models/ModelsProcessor.h"
+#include "sci/models/GribFields.h"
+#include "sci/models/Inventory.h"
+#include "sci/models/Projection.h"
 #include "sci/models/WindRotation.h"
 #include "sci/models/IdxPeriod.h"
 #include "sci/models/LatLonWrap.h"
@@ -43,6 +48,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -64,8 +70,6 @@ using sci::l3::ModelFrame;
 using sci::l3::RdaWriter;
 
 namespace {
-
-constexpr double kKnots = 1.943844;
 
 // ------------------------------------------------------------------ logging
 
@@ -91,54 +95,6 @@ void logError(const std::string& message) {
 }
 
 // ----------------------------------------------------------------- products
-
-// One GRIB message, named the way the .idx inventory names it. `when`
-// picks among messages of the same variable and level:
-//   nullptr   the instantaneous one ("anl" / "N hour fcst")
-//   "acc1"    the accumulation over the last output step ("N-1-N hour acc"
-//             for HRRR, "N-6-N hour acc" for GFS)
-//   "accrun"  the accumulation since the run started ("0-N hour acc", or
-//             GFS's "0-D day acc" on whole days)
-//   "max"     the maximum over the last step ("... max fcst")
-//   "min"     the minimum over the last step ("... min fcst")
-//   "ave"     the average over the last step ("0-6 hour ave fcst")
-// For GFS and GEFS the step is 6 h: these products exist only on 6-hour marks
-// (the GFS 3-hourly files in between hold 3-hour buckets; see IdxPeriod.h).
-// Products with an accumulated, maximum, minimum or average field have no F00.
-// A product listed here that the model's files lack is looked for again on
-// every pass of every hour, so the tables list only what the files carry.
-struct Field {
-    const char* var;     // e.g. "CAPE"
-    const char* level;   // e.g. "90-0 mb above ground"
-    const char* when = nullptr;
-    int src = 0;         // 0: the model's files; 1: its ensemble spread files
-};
-
-enum class Combine {
-    None,    // the field itself
-    Hypot,   // vector magnitude of two components
-    Minus,   // first minus second (height above ground)
-    Stp,     // fixed-layer significant tornado parameter
-    PType,   // categorical rain / snow / sleet / freezing rain flags -> 1..4
-    VecDiff, // magnitude of (u1, v1) - (u0, v0): fields u0, v0, u1, v1
-    Lapse,   // lapse rate, C/km: fields T lower, T upper, Z lower, Z upper
-    FeelsLike,  // deg F from T (K), RH (%), u, v (m/s): wind chill / heat index
-    Wdir,       // meteorological wind direction (degrees from) from U/V
-    Mask,       // first times the second clamped to 0..1 (precipitation x the
-                // share of the step a categorical type such as CSNOW held)
-};
-
-struct ProductSpec {
-    const char* id;
-    int16_t code;
-    std::vector<Field> fields;
-    Combine combine;
-    double scale;       // native -> stored unit
-    double offset;
-    float qmin;         // stored value range (16-bit quantization)
-    float qmax;
-    double emptyBelow;  // cells below this (stored unit) are left empty
-};
 
 bool hasF00(const ProductSpec& p) {
     for (const auto& f : p.fields)
@@ -205,6 +161,26 @@ double combine(const ProductSpec& p, const double* v) {
     }
     case Combine::FeelsLike: return feelsLike(v);
     case Combine::Mask: return v[0] * std::clamp(v[1], 0.0, 1.0);
+    case Combine::Delta: return std::max(0.0, v[0] - v[1]);
+    case Combine::TypeProb: {
+        // Chances (%) of rain, snow, sleet and freezing rain at this hour. A
+        // type is named where precipitation of any kind is at least 20% likely.
+        if (v[0] + v[1] + v[2] + v[3] < 20.0) return std::nan("");
+        return 1 + static_cast<int>(std::max_element(v, v + 4) - v);
+    }
+    case Combine::WmoType:
+        switch (static_cast<int>(std::lround(v[0]))) {
+        case 1: case 2: case 11: return 1;           // rain, thunderstorm, drizzle
+        case 5: case 6: case 7: return 2;            // snow, wet snow, rain and snow
+        case 4: case 8: case 9: case 10: return 3;   // mixed ice, ice pellets, graupel, hail
+        case 3: case 12: return 4;                   // freezing rain, freezing drizzle
+        default: return std::nan("");
+        }
+    case Combine::RhFromDew: {
+        // Magnus formula over water
+        const auto e = [](double k) { return std::exp(17.625 * (k - 273.15) / (k - 273.15 + 243.04)); };
+        return std::clamp(100.0 * e(v[1]) / e(v[0]), 0.0, 100.0);
+    }
     case Combine::Wdir: {
         // Meteorological "from" direction (degrees) from U/V components.
         const double spd = std::hypot(v[0], v[1]);
@@ -216,13 +192,6 @@ double combine(const ProductSpec& p, const double* v) {
     }
     return v[0];
 }
-
-constexpr double kInPerMm = 1.0 / 25.4;
-constexpr double kInPerM = 39.3701;
-constexpr const char* kColumn = "entire atmosphere (considered as a single layer)";
-
-constexpr double kKft = 0.00328084;        // m -> thousands of feet
-constexpr double kInPerHour = 3600.0 / 25.4;  // kg/m^2/s -> in/h
 
 // HRRR products (wrfsfc file). Codes 3001..
 const std::vector<ProductSpec>& hrrrProducts() {
@@ -886,51 +855,7 @@ const std::vector<ProductSpec>& gefsMeanProducts() {
     return kProducts;
 }
 
-// ------------------------------------------------------------------ options
-
-struct Options {
-    fs::path dataDir = sci::core::resolve_data_dir("models");
-    bool dataDirFromCli = false;
-    bool once = false;
-    std::set<std::string> models{"hrrr", "gfs", "rrfs", "gefs"};
-    int intervalSeconds = 180;
-    int maxForecastHour = 48;   // HRRR: hourly runs stop at 18; 00/06/12/18z go to 48
-    int keepRuns = 3;           // HRRR: newest hourly runs, plus the newest 00/06/12/18z run
-    double gridStepDeg = 0.04;  // HRRR output grid: ~3.3-4.4 km, about its 3 km
-    int gfsMaxForecastHour = 384;
-    int gfsStep = 3;            // hours between GFS frames: 3 or 6 (--gfs-step)
-    int downloadThreads = 8;
-    bool nomadsOnly = false;
-    std::set<std::string> products;   // empty: every product (--products limits, for testing)
-};
-
-// One model: where its files are, its grid, runs and products.
-struct OutputGrid {
-    double latMax = 53.0, latMin = 21.0, lonMin = -134.5, lonMax = -60.5, step = 0.04;
-    uint16_t nlat = 0, nlon = 0;
-};
-
-struct ModelDef {
-    const char* id;          // "hrrr"
-    const char* station;     // "HRRR": index station and directory
-    const char* bucket;
-    const char* nomadsBase;
-    const std::vector<ProductSpec>* products;
-    OutputGrid grid;         // the area and step written
-    int cycleEvery;          // hours between runs
-    int accStep;             // hours of an "acc1" accumulation
-    std::string (*fileName)(const std::tm& cycle, int fh);
-    // Optional secondary GRIB (e.g. HRRR wrfprsf pressure levels alongside wrfsfcf).
-    std::string (*fileName2)(const std::tm& cycle, int fh) = nullptr;
-    int (*lastHour)(const Options& o, const std::tm& cycle);
-    int (*hourStep)(const Options& o, int fh);
-    int keepRuns;            // newest runs kept (HRRR adds its newest 00/06/12/18z run)
-    int fileDigits;          // f00 / f000
-    // Ensemble spread (std dev) files, read for fields with src 1; the second
-    // one fills fields the first lacks (like fileName2 for the mean).
-    std::string (*spreadFile)(const std::tm& cycle, int fh) = nullptr;
-    std::string (*spreadFile2)(const std::tm& cycle, int fh) = nullptr;
-};
+// ------------------------------------------------------------------ models
 
 std::string hrrrFile(const std::tm& cycle, int fh) {
     char buf[96];
@@ -1015,19 +940,29 @@ int hrrrStep(const Options&, int) { return 1; }
 int gfsStepFn(const Options& o, int) { return o.gfsStep; }
 
 const ModelDef& hrrrModel() {
-    static const ModelDef m{"hrrr", "HRRR", sci::aws::kHrrrBucket,
+    static const ModelDef kModel = [] {
+        ModelDef m{"hrrr", "HRRR", sci::aws::kHrrrBucket,
                             "https://nomads.ncep.noaa.gov/pub/data/nccf/com/hrrr/prod/",
                             &hrrrProducts(), OutputGrid{}, 1, 1, hrrrFile, hrrrPrsFile, hrrrLastHour, hrrrStep, 3, 2};
-    return m;
+        m.priority = 0;
+        m.summary = "High-Resolution Rapid Refresh, CONUS 3 km, hourly; to 48 h at 00/06/12/18z";
+        return m;
+    }();
+    return kModel;
 }
 
 // GFS: global 0.25 degree grid.
 const ModelDef& gfsModel() {
-    static const ModelDef m{"gfs", "GFS", sci::aws::kGfsBucket,
+    static const ModelDef kModel = [] {
+        ModelDef m{"gfs", "GFS", sci::aws::kGfsBucket,
                             "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod/",
                             &gfsProducts(), OutputGrid{90.0, -90.0, -180.0, 180.0, 0.25}, 6, 6,
                             gfsFile, nullptr, gfsLastHour, gfsStepFn, 2, 3};
-    return m;
+        m.priority = 1;
+        m.summary = "Global Forecast System, 0.25 deg, to 384 h";
+        return m;
+    }();
+    return kModel;
 }
 
 int rrfsLastHour(const Options& /*o*/, const std::tm& cycle) {
@@ -1038,11 +973,16 @@ int rrfsStep(const Options& /*o*/, int /*fh*/) { return 1; }
 
 const ModelDef& rrfsModel() {
     // CONUS 3km on Lambert grid (remapped to lat/lon by the existing mapper).
-    static const ModelDef m{"rrfs", "RRFS", "noaa-rrfs-ops-pds",
+    static const ModelDef kModel = [] {
+        ModelDef m{"rrfs", "RRFS", "noaa-rrfs-ops-pds",
                             "https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/prod/",
                             &rrfsProducts(),
                             OutputGrid{}, 1, 1, rrfsFile, rrfs2dFile, rrfsLastHour, rrfsStep, 2, 3};
-    return m;
+        m.priority = 1;
+        m.summary = "Rapid Refresh Forecast System, CONUS 3 km, to 60 h";
+        return m;
+    }();
+    return kModel;
 }
 
 int gefsLastHourFn(const Options& /*o*/, const std::tm& /*cycle*/) { return 240; }
@@ -1050,13 +990,64 @@ int gefsStep(const Options& /*o*/, int fh) { return fh < 240 ? 6 : 6; }
 
 const ModelDef& gefsMeanModel() {
     // GEFS mean, global 0.25 degree grid.
-    static const ModelDef m{"gefs", "GEFS", "noaa-gefs-pds",
+    static const ModelDef kModel = [] {
+        ModelDef m{"gefs", "GEFS", "noaa-gefs-pds",
                             "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gens/prod/",
                             &gefsMeanProducts(),
                             OutputGrid{90.0, -90.0, -180.0, 180.0, 0.25},
                             6, 6, gefsMeanFile, gefsMeanFileA, gefsLastHourFn, gefsStep, 2, 3,
                             gefsSpreadFile, gefsSpreadFileA};
-    return m;
+        m.priority = 1;
+        m.summary = "GEFS ensemble mean and spread, global, to 240 h";
+        return m;
+    }();
+    return kModel;
+}
+
+// Every model, the core ones first.
+const std::vector<const ModelDef*>& allModels() {
+    static const std::vector<const ModelDef*> kAll = [] {
+        std::vector<const ModelDef*> v{&hrrrModel(), &gfsModel(), &rrfsModel(), &gefsMeanModel()};
+        const auto& suite = suiteModels(hrrrProducts(), rrfsProducts());
+        v.insert(v.end(), suite.begin(), suite.end());
+        return v;
+    }();
+    return kAll;
+}
+
+// What runs without --models: the models the app's Forecast page reads.
+const std::set<std::string>& coreModels() {
+    static const std::set<std::string> kCore{"hrrr", "gfs", "rrfs", "gefs", "nbm"};
+    return kCore;
+}
+
+// "hrrr,nbm", "core", "all" or a mix. False, with the offending name logged,
+// on a model that does not exist.
+bool parseModelList(const std::string& text, std::set<std::string>& out) {
+    std::set<std::string> list;
+    std::stringstream ss(text);
+    for (std::string name; std::getline(ss, name, ',');) {
+        name.erase(std::remove_if(name.begin(), name.end(), [](unsigned char c) { return std::isspace(c); }), name.end());
+        if (name.empty()) continue;
+        if (name == "core") { list.insert(coreModels().begin(), coreModels().end()); continue; }
+        bool known = name == "all";
+        for (const ModelDef* m : allModels())
+            if (name == "all" || name == m->id) { list.insert(m->id); known = true; }
+        if (!known) {
+            logError("Unknown model \"" + name + "\" (--list-models shows them)");
+            return false;
+        }
+    }
+    if (list.empty()) { logError("No models given (--list-models shows them)"); return false; }
+    out = std::move(list);
+    return true;
+}
+
+void printModels() {
+    for (const ModelDef* m : allModels())
+        std::cout << (coreModels().count(m->id) ? "* " : "  ") << std::left << std::setw(8) << m->id
+                  << std::setw(4) << m->products->size() << " products  " << m->summary << "\n";
+    std::cout << "* = core: runs without --models\n";
 }
 
 void printUsage(const char* argv0) {
@@ -1064,7 +1055,9 @@ void printUsage(const char* argv0) {
         << "Usage: " << argv0 << " [options]\n"
         << "  --data-dir DIR        Output directory (default: <data root>/models)\n"
         << "  --once                One pass, then exit\n"
-        << "  --models LIST         Models to process: hrrr,gfs,rrfs,gefs (default: all)\n"
+        << "  --models LIST         Models to process, e.g. hrrr,nbm,ifs; \"core\" (default:\n"
+        << "                        hrrr,gfs,rrfs,gefs,nbm) or \"all\"\n"
+        << "  --list-models         Show every model, then exit\n"
         << "  --interval N          Seconds between passes (default: 180)\n"
         << "  --max-fh N            Last forecast hour (default: 48; hourly runs stop at 18,\n"
         << "                        the 00/06/12/18z runs go to 48)\n"
@@ -1072,11 +1065,14 @@ void printUsage(const char* argv0) {
         << "                        run (and the one before it until the new one is complete)\n"
         << "  --grid-step DEG       HRRR output grid step in degrees (default: 0.04)\n"
         << "  --gfs-max-fh N        Last GFS forecast hour (default: 384)\n"
-        << "  --gfs-step N          Hours between GFS frames, 3 or 6 (default: 6; 6-hour\n"
+        << "  --gfs-step N          Hours between GFS frames, 3 or 6 (default: 3; 6-hour\n"
         << "                        precipitation is only written on 6-hour steps)\n"
         << "  --threads N           Parallel byte-range downloads (default: 8)\n"
+        << "  --parallel N          Forecast hours worked on at once, over all models\n"
+        << "                        (default: 4)\n"
         << "  --nomads-only         Skip the AWS bucket\n"
-        << "  --products LIST       Only these product ids, e.g. snow06,frzr06 (testing)\n";
+        << "  --products LIST       Only these product ids, e.g. snow06,frzr06 (testing)\n"
+        << "  --limit-fh N          No model goes past this forecast hour (testing)\n";
 }
 
 bool parseOptions(int argc, char** argv, Options& o) {
@@ -1102,13 +1098,12 @@ bool parseOptions(int argc, char** argv, Options& o) {
             else if (arg == "--grid-step" && next(v)) o.gridStepDeg = std::clamp(std::stod(v), 0.01, 0.5);
             else if (arg == "--gfs-max-fh" && next(v)) o.gfsMaxForecastHour = std::clamp(std::stoi(v), 0, 384);
             else if (arg == "--gfs-step" && next(v)) o.gfsStep = std::stoi(v) == 3 ? 3 : 6;
+            else if (arg == "--list-models") { printModels(); return false; }
             else if (arg == "--models" && next(v)) {
-                o.models.clear();
-                std::stringstream ss(v);
-                for (std::string m; std::getline(ss, m, ',');)
-                    if (m == "hrrr" || m == "gfs" || m == "rrfs" || m == "gefs") o.models.insert(m);
-                if (o.models.empty()) { logError("--models: hrrr,gfs,rrfs,gefs"); return false; }
+                if (!parseModelList(v, o.models)) return false;
             }
+            else if (arg == "--parallel" && next(v)) o.parallelHours = std::clamp(std::stoi(v), 1, 16);
+            else if (arg == "--limit-fh" && next(v)) o.limitForecastHour = std::max(0, std::stoi(v));
             else if (arg == "--products" && next(v)) {
                 std::stringstream ss(v);
                 for (std::string pr; std::getline(ss, pr, ',');)
@@ -1127,13 +1122,9 @@ bool parseOptions(int argc, char** argv, Options& o) {
     }
     if (const char* env = std::getenv("SC_MODELS_NOMADS_ONLY"); env && *env && std::strcmp(env, "0") != 0)
         o.nomadsOnly = true;
-    if (const char* env = std::getenv("SC_MODELS_LIST"); env && *env) {
-        std::set<std::string> list;
-        std::stringstream ss(env);
-        for (std::string m; std::getline(ss, m, ',');)
-            if (m == "hrrr" || m == "gfs" || m == "rrfs" || m == "gefs") list.insert(m);
-        if (!list.empty()) o.models = list;
-    }
+    if (const char* env = std::getenv("SC_MODELS_LIST"); env && *env)
+        if (!parseModelList(env, o.models)) return false;
+    if (o.models.empty()) o.models = coreModels();
     return true;
 }
 
@@ -1168,15 +1159,33 @@ long httpGet(const std::string& url, const std::string& range, std::string& out)
     return status;
 }
 
-// Where one forecast hour's file lives: the AWS bucket or NOMADS.
+// Whether a file exists, without fetching it.
+bool httpExists(const std::string& url) {
+    CURL* curl = curl_easy_init();
+    if (!curl) return false;
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "stratoform-models");
+    curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+    long status = 0;
+    if (curl_easy_perform(curl) == CURLE_OK)
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_cleanup(curl);
+    return status == 200;
+}
+
+// Where one forecast hour's file lives: the AWS bucket or a web server.
 struct Source {
     bool s3 = true;
-    std::string key;   // bucket key, or the NOMADS URL
+    std::string key;   // bucket key, or the URL
     std::string bucket;
 };
 
 // Whole object (the .idx) or a byte range [first, last] (last < 0 = to end).
-bool fetch(const Source& src, long long first, long long last, std::string& out) {
+// `notFound`, when given, tells a file that is not there from a failed download.
+bool fetch(const Source& src, long long first, long long last, std::string& out, bool* notFound = nullptr) {
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (attempt) std::this_thread::sleep_for(std::chrono::seconds(1 + attempt));
         if (src.s3) {
@@ -1191,7 +1200,10 @@ bool fetch(const Source& src, long long first, long long last, std::string& out)
             if (first >= 0) range = std::to_string(first) + "-" + (last >= 0 ? std::to_string(last) : "");
             const long status = httpGet(src.key, range, out);
             if (status == 200 || status == 206) return true;
-            if (status == 404) return false;
+            if (status == 404) {
+                if (notFound) *notFound = true;
+                return false;
+            }
         }
     }
     return false;
@@ -1212,20 +1224,26 @@ long long objectSize(const Source& src) {
 
 // ------------------------------------------------------------------ GRIB
 
-// The source grid: a Lambert conformal grid (HRRR, RRFS) or a regular
-// latitude/longitude grid (GFS, GEFS).
+enum class GridKind { Lambert, LatLon, PolarStereographic, Mercator, RotatedLatLon };
+
+// The source grid. Angles in degrees, dx and dy in metres.
 struct SourceGrid {
-    bool latlon = false;
+    GridKind kind = GridKind::Lambert;
+    bool latlon = false;   // kind is LatLon
     long nx = 0, ny = 0;
     double lat1 = 0, lon1 = 0;
-    // Lambert
+    // Lambert; polar stereographic (lov, lad); Mercator (lad)
+    double lad = 0;
     double lov = 0, latin1 = 0, latin2 = 0, dx = 0, dy = 0;
     double radius = 6371229.0;
     // lat/lon: increments in degrees (j runs south when jScansPositively = 0)
     double di = 0, dj = 0;
-    long scanning = 64;
+    // Rotated lat/lon: the southern pole and the rotation about it
+    double poleLat = 0, poleLon = 0, angle = 0;
+    long scanning = 64;    // 0: rows run north to south, 64: south to north
     bool operator==(const SourceGrid& o) const {
-        return latlon == o.latlon && nx == o.nx && ny == o.ny && lat1 == o.lat1 && lon1 == o.lon1 &&
+        return kind == o.kind && lad == o.lad && poleLat == o.poleLat && poleLon == o.poleLon &&
+               angle == o.angle && nx == o.nx && ny == o.ny && lat1 == o.lat1 && lon1 == o.lon1 &&
                lov == o.lov && latin1 == o.latin1 && latin2 == o.latin2 && dx == o.dx && dy == o.dy &&
                di == o.di && dj == o.dj && scanning == o.scanning;
     }
@@ -1236,7 +1254,7 @@ struct Message {
     // NaN where missing. float: a decoded HRRR field is 1.9 M points, and an
     // hour needs a few hundred of them (#29); the output is 8/16-bit anyway.
     std::vector<float> values;
-    // U/V along the grid axes rather than east/north (HRRR, RRFS Lambert).
+    // U/V along the grid axes rather than east/north (HRRR, RRFS).
     bool uvGridRelative = false;
 };
 
@@ -1250,6 +1268,20 @@ bool decodeMessage(const std::string& bytes, Message& out) {
     size_t len = sizeof gridType;
     codes_get_string(h, "gridType", gridType, &len);
     getl("scanningMode", out.grid.scanning);
+    const bool alternate = out.grid.scanning & sci::models::kAlternateRows;
+    out.grid.scanning &= ~sci::models::kAlternateRows;
+    auto readUv = [&]() {
+        // Flag table 3.3, bit 5. The flags themselves: ecCodes names the bit
+        // (uvRelativeToGrid) for Lambert grids but not for polar ones.
+        long flags = 0;
+        if (codes_get_long(h, "resolutionAndComponentFlags", &flags) == 0) out.uvGridRelative = flags & 8;
+    };
+    auto readRadius = [&]() {
+        double radius = 0;
+        if (codes_get_double(h, "radius", &radius) == 0 && radius > 6.0e6) out.grid.radius = radius;
+    };
+    // Rows north to south or south to north; columns always run east.
+    ok = ok && (out.grid.scanning == 64 || out.grid.scanning == 0);
     if (std::strcmp(gridType, "lambert") == 0) {
         getl("Nx", out.grid.nx);
         getl("Ny", out.grid.ny);
@@ -1260,12 +1292,47 @@ bool decodeMessage(const std::string& bytes, Message& out) {
         getd("Latin2InDegrees", out.grid.latin2);
         getd("DxInMetres", out.grid.dx);
         getd("DyInMetres", out.grid.dy);
-        double radius = 0;
-        if (codes_get_double(h, "radius", &radius) == 0 && radius > 6.0e6) out.grid.radius = radius;
-        ok = ok && (out.grid.scanning == 64 || out.grid.scanning == 0);
-        long uvRelative = 0;
-        if (codes_get_long(h, "uvRelativeToGrid", &uvRelative) == 0) out.uvGridRelative = uvRelative != 0;
+        readRadius();
+        readUv();
+    } else if (std::strcmp(gridType, "polar_stereographic") == 0) {
+        out.grid.kind = GridKind::PolarStereographic;
+        getl("Nx", out.grid.nx);
+        getl("Ny", out.grid.ny);
+        getd("latitudeOfFirstGridPointInDegrees", out.grid.lat1);
+        getd("longitudeOfFirstGridPointInDegrees", out.grid.lon1);
+        getd("orientationOfTheGridInDegrees", out.grid.lov);
+        getd("LaDInDegrees", out.grid.lad);
+        getd("DxInMetres", out.grid.dx);
+        getd("DyInMetres", out.grid.dy);
+        long south = 0;
+        codes_get_long(h, "projectionCentreFlag", &south);
+        ok = ok && !(south & 128);
+        readRadius();
+        readUv();
+    } else if (std::strcmp(gridType, "mercator") == 0) {
+        out.grid.kind = GridKind::Mercator;
+        getl("Ni", out.grid.nx);
+        getl("Nj", out.grid.ny);
+        getd("latitudeOfFirstGridPointInDegrees", out.grid.lat1);
+        getd("longitudeOfFirstGridPointInDegrees", out.grid.lon1);
+        getd("LaDInDegrees", out.grid.lad);
+        getd("DiInMetres", out.grid.dx);
+        getd("DjInMetres", out.grid.dy);
+        readRadius();
+    } else if (std::strcmp(gridType, "rotated_ll") == 0) {
+        out.grid.kind = GridKind::RotatedLatLon;
+        getl("Ni", out.grid.nx);
+        getl("Nj", out.grid.ny);
+        getd("latitudeOfFirstGridPointInDegrees", out.grid.lat1);
+        getd("longitudeOfFirstGridPointInDegrees", out.grid.lon1);
+        getd("iDirectionIncrementInDegrees", out.grid.di);
+        getd("jDirectionIncrementInDegrees", out.grid.dj);
+        getd("latitudeOfSouthernPoleInDegrees", out.grid.poleLat);
+        getd("longitudeOfSouthernPoleInDegrees", out.grid.poleLon);
+        getd("angleOfRotationInDegrees", out.grid.angle);
+        ok = ok && out.grid.di > 0 && out.grid.dj > 0;
     } else if (std::strcmp(gridType, "regular_ll") == 0) {
+        out.grid.kind = GridKind::LatLon;
         out.grid.latlon = true;
         getl("Ni", out.grid.nx);
         getl("Nj", out.grid.ny);
@@ -1273,8 +1340,7 @@ bool decodeMessage(const std::string& bytes, Message& out) {
         getd("longitudeOfFirstGridPointInDegrees", out.grid.lon1);
         getd("iDirectionIncrementInDegrees", out.grid.di);
         getd("jDirectionIncrementInDegrees", out.grid.dj);
-        // 0: rows run north to south; 64: south to north. Columns run east.
-        ok = ok && (out.grid.scanning == 0 || out.grid.scanning == 64) && out.grid.di > 0 && out.grid.dj > 0;
+        ok = ok && out.grid.di > 0 && out.grid.dj > 0;
     } else {
         ok = false;
     }
@@ -1282,15 +1348,18 @@ bool decodeMessage(const std::string& bytes, Message& out) {
     if (ok && codes_get_size(h, "values", &n) == 0 &&
         n == static_cast<size_t>(out.grid.nx * out.grid.ny)) {
         out.values.resize(n);
+        bool decoded = false;
 #if defined(ECCODES_VERSION) && ECCODES_VERSION >= 23000
-        if (codes_get_float_array(h, "values", out.values.data(), &n)) ok = false;
-#else
-        {
+        decoded = codes_get_float_array(h, "values", out.values.data(), &n) == 0;
+#endif
+        // JPEG 2000 packing (the RAP, Environment Canada) has no single-precision
+        // decoder in ecCodes, and older versions have none at all.
+        if (!decoded) {
+            n = out.values.size();
             std::vector<double> tmp(n);
             if (codes_get_double_array(h, "values", tmp.data(), &n)) ok = false;
-            std::copy(tmp.begin(), tmp.end(), out.values.begin());
+            else std::copy(tmp.begin(), tmp.end(), out.values.begin());
         }
-#endif
         double missing = 9999;
         codes_get_double(h, "missingValue", &missing);
         long bitmap = 0;
@@ -1298,6 +1367,7 @@ bool decodeMessage(const std::string& bytes, Message& out) {
         const float missingF = static_cast<float>(missing);
         if (bitmap)
             for (float& v : out.values) if (v == missingF) v = std::nanf("");
+        if (alternate) sci::models::straightenRows(out.values, out.grid.nx, out.grid.ny);
     } else {
         ok = false;
     }
@@ -1308,7 +1378,7 @@ bool decodeMessage(const std::string& bytes, Message& out) {
 // ------------------------------------------------------------ reprojection
 
 // For each output cell, the source cell (bilinear: fractional i/j) or -1.
-// Lambert grids also keep, per output cell, the sin/cos of the angle between
+// Conic and polar grids also keep, per output cell, the sin/cos of the angle between
 // the grid's +y axis and true north, to turn grid-relative winds earth-relative.
 struct Mapping {
     SourceGrid grid;
@@ -1331,6 +1401,36 @@ void lambertForward(const SourceGrid& g, double latDeg, double lonDeg, double& x
     y = -rho * std::cos(theta);
 }
 
+// Grid coordinates of a point: metres, or degrees on a rotated grid.
+void gridForward(const SourceGrid& g, double lat, double lon, double& x, double& y) {
+    switch (g.kind) {
+    case GridKind::Lambert: lambertForward(g, lat, lon, x, y); return;
+    case GridKind::PolarStereographic:
+        sci::models::polarStereographicForward(lat, lon, g.lad, g.lov, g.radius, x, y);
+        return;
+    case GridKind::Mercator: sci::models::mercatorForward(lat, lon, g.lad, g.lon1, g.radius, x, y); return;
+    case GridKind::RotatedLatLon: {
+        double rlat = 0, rlon = 0;
+        sci::models::rotatedForward(lat, lon, g.poleLat, g.poleLon, g.angle, rlat, rlon);
+        x = sci::models::wrap180(rlon - g.lon1);
+        y = rlat;
+        return;
+    }
+    case GridKind::LatLon: x = lon; y = lat; return;
+    }
+}
+
+const char* gridName(GridKind k) {
+    switch (k) {
+    case GridKind::Lambert: return "Lambert";
+    case GridKind::PolarStereographic: return "Polar stereographic";
+    case GridKind::Mercator: return "Mercator";
+    case GridKind::RotatedLatLon: return "Rotated lat/lon";
+    case GridKind::LatLon: break;
+    }
+    return "Lat/lon";
+}
+
 std::shared_ptr<const Mapping> mappingFor(const SourceGrid& g, const OutputGrid& want) {
     static std::mutex mutex;
     static std::vector<std::shared_ptr<const Mapping>> cache;  // one per model
@@ -1349,9 +1449,14 @@ std::shared_ptr<const Mapping> mappingFor(const SourceGrid& g, const OutputGrid&
     m->fi.assign(total, -1.0f);
     m->fj.assign(total, -1.0f);
     double x0 = 0, y0 = 0;
-    if (!g.latlon) lambertForward(g, g.lat1, g.lon1 > 180 ? g.lon1 - 360 : g.lon1, x0, y0);
-    const double cone = g.latlon ? 0.0 : sci::models::lambertConeConstant(g.latin1, g.latin2);
-    if (!g.latlon) {
+    if (g.kind == GridKind::RotatedLatLon) y0 = g.lat1;   // the first point is in rotated coordinates
+    else if (!g.latlon) gridForward(g, g.lat1, sci::models::wrap180(g.lon1), x0, y0);
+    const double dx = g.kind == GridKind::RotatedLatLon ? g.di : g.dx;
+    const double dy = g.kind == GridKind::RotatedLatLon ? g.dj : g.dy;
+    // Mercator and rotated grids: no model here has grid-relative winds on one.
+    const bool rotates = g.kind == GridKind::Lambert || g.kind == GridKind::PolarStereographic;
+    const double cone = g.kind == GridKind::Lambert ? sci::models::lambertConeConstant(g.latin1, g.latin2) : 1.0;
+    if (rotates) {
         m->rotSin.assign(total, 0.0f);
         m->rotCos.assign(total, 1.0f);
     }
@@ -1367,17 +1472,17 @@ std::shared_ptr<const Mapping> mappingFor(const SourceGrid& g, const OutputGrid&
                 j = g.scanning == 64 ? (lat - g.lat1) / g.dj : (g.lat1 - lat) / g.dj;
             } else {
                 double x, y;
-                lambertForward(g, lat, lon, x, y);
-                i = (x - x0) / g.dx;
+                gridForward(g, lat, lon, x, y);
+                i = (x - x0) / dx;
                 // scanning 64: rows run south to north from the first point.
-                j = g.scanning == 64 ? (y - y0) / g.dy : (y0 - y) / g.dy;
+                j = g.scanning == 64 ? (y - y0) / dy : (y0 - y) / dy;
             }
             const double iMax = g.latlon && sci::models::wrapsGlobally(g.nx, g.di) ? g.nx : g.nx - 1;
             if (i < 0 || j < 0 || i > iMax || j > g.ny - 1) continue;
             const size_t k = static_cast<size_t>(r) * m->out.nlon + c;
             m->fi[k] = static_cast<float>(i);
             m->fj[k] = static_cast<float>(j);
-            if (!g.latlon) {
+            if (rotates) {
                 const double a = sci::models::lambertRotationAngle(cone, lon, g.lov);
                 m->rotSin[k] = static_cast<float>(std::sin(a));
                 m->rotCos[k] = static_cast<float>(std::cos(a));
@@ -1385,7 +1490,7 @@ std::shared_ptr<const Mapping> mappingFor(const SourceGrid& g, const OutputGrid&
         }
     }
     cache.push_back(m);
-    logInfo(std::string(g.latlon ? "Lat/lon" : "Lambert") + " -> lat/lon mapping built: " +
+    logInfo(std::string(gridName(g.kind)) + " -> lat/lon mapping built: " +
             std::to_string(m->out.nlon) + "x" + std::to_string(m->out.nlat) + " @" + std::to_string(step) + " deg");
     return m;
 }
@@ -1404,6 +1509,12 @@ double bilinear(const Message& msg, float fi, float fj) {
         return msg.values[std::lround(fj) * nx + sci::models::nearestColumn(fi, nx, wrap)];
     }
     return (v00 * (1 - a) + v10 * a) * (1 - b) + (v01 * (1 - a) + v11 * a) * b;
+}
+
+double nearestValue(const Message& msg, float fi, float fj) {
+    const long nx = msg.grid.nx;
+    const bool wrap = msg.grid.latlon && sci::models::wrapsGlobally(nx, msg.grid.di);
+    return msg.values[std::lround(fj) * nx + sci::models::nearestColumn(fi, nx, wrap)];
 }
 
 // ------------------------------------------------------------------ index
@@ -1471,9 +1582,40 @@ bool insertRow(sqlite3* db, const char* station, const ProductSpec& p, const std
 std::string stamp(const std::tm& t);
 
 // A run is complete once it has a frame for every output hour.
+// Products a model's files turned out not to hold at an hour (the NBM stops
+// hourly amounts at 48 h, the snow percentiles at 54): looked for once per run
+// rather than on every pass. Forgotten with the run, or on a restart.
+class AbsentProducts {
+public:
+    void add(const std::string& run, int fh, const char* product) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        runs_[run].insert(key(fh, product));
+    }
+    bool has(const std::string& run, int fh, const char* product) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = runs_.find(run);
+        return it != runs_.end() && it->second.count(key(fh, product));
+    }
+    void forget(const std::string& run) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        runs_.erase(run);
+    }
+private:
+    static std::string key(int fh, const char* product) { return std::to_string(fh) + "|" + product; }
+    std::mutex mutex_;
+    std::map<std::string, std::set<std::string>> runs_;   // "STATION/run" -> "fh|product"
+};
+AbsentProducts g_absent;
+
+// The last forecast hour wanted of a run.
+int lastHourOf(const ModelDef& m, const Options& o, const std::tm& cycle) {
+    const int last = m.lastHour(o, cycle);
+    return o.limitForecastHour > 0 ? std::min(last, o.limitForecastHour) : last;
+}
+
 int expectedHours(const ModelDef& m, const Options& o, int lastFh) {
     int n = 0;
-    for (int fh = 0; fh <= lastFh; fh += m.hourStep(o, fh)) ++n;
+    for (int fh = m.firstHour; fh <= lastFh; fh += m.hourStep(o, fh)) ++n;
     return n;
 }
 
@@ -1510,7 +1652,7 @@ std::set<std::string> keptRuns(const ModelDef& m, const Options& o, sqlite3* db,
         // GFS/GEFS/RRFS: a newer run still coming in does not push out the last full one.
         for (const std::string& r : runs) {
             kept.insert(r);
-            if (runComplete(m, o, db, r, m.lastHour(o, parseStamp(r)))) break;
+            if (runComplete(m, o, db, r, lastHourOf(m, o, parseStamp(r)))) break;
         }
         return kept;
     }
@@ -1519,7 +1661,7 @@ std::set<std::string> keptRuns(const ModelDef& m, const Options& o, sqlite3* db,
         const int hour = std::atoi(r.substr(9, 2).c_str());
         if (hour % 6 != 0) continue;
         kept.insert(r);
-        if (runComplete(m, o, db, r, m.lastHour(o, parseStamp(r)))) break;
+        if (runComplete(m, o, db, r, lastHourOf(m, o, parseStamp(r)))) break;
     }
     return kept;
 }
@@ -1549,6 +1691,7 @@ void pruneRuns(const ModelDef& m, const Options& o, sqlite3* db) {
             sqlite3_step(del);
             sqlite3_finalize(del);
         }
+        g_absent.forget(std::string(m.station) + "/" + run);
         logInfo(std::string(m.station) + " run " + run + " removed");
     }
 
@@ -1602,49 +1745,64 @@ std::tm addHours(const std::tm& t, int hours) {
     return out;
 }
 
-struct IdxLine {
-    long long start = 0;
-    long long end = -1;   // inclusive, -1 = to end of file
-    std::string var, level, when;
-};
-
-std::vector<IdxLine> parseIdx(const std::string& text) {
-    std::vector<IdxLine> lines;
-    std::istringstream in(text);
-    std::string line;
-    while (std::getline(in, line)) {
-        std::vector<std::string> f;
-        std::string part;
-        std::istringstream ls(line);
-        while (std::getline(ls, part, ':')) f.push_back(part);
-        if (f.size() < 6) continue;
-        IdxLine l;
-        try { l.start = std::stoll(f[1]); } catch (...) { continue; }
-        l.var = f[3];
-        l.level = f[4];
-        l.when = f[5];
-        lines.push_back(l);
-    }
-    for (size_t i = 0; i + 1 < lines.size(); ++i) lines[i].end = lines[i + 1].start - 1;
-    return lines;
-}
-
 std::string fieldKey(const Field& f) {
-    return std::string(f.var) + "|" + f.level + "|" + (f.when ? f.when : "") + "|" + std::to_string(f.src);
+    return std::string(f.var) + "|" + f.level + "|" + (f.when ? f.when : "") + "|" + std::to_string(f.src) + "|" +
+           (f.qual ? f.qual : "*") + "|" + std::to_string(f.period) + "|" + std::to_string(f.back);
 }
+
+int periodOf(const ModelDef& m, const Field& f) { return f.period > 0 ? f.period : m.accStep; }
+
+// How many forecast hours are worked on at once, over all models: an hour
+// holds up to a few hundred MB of decoded fields and some download threads.
+// When hours wait, the model with the lowest priority number goes first.
+class HourGate {
+public:
+    void setSlots(int n) { free_ = n; }
+    void enter(int priority) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++waiting_[priority];
+        cv_.wait(lock, [&] { return free_ > 0 && waiting_.begin()->first == priority; });
+        if (--waiting_[priority] == 0) waiting_.erase(priority);
+        --free_;
+        cv_.notify_all();
+    }
+    void leave() {
+        { std::lock_guard<std::mutex> lock(mutex_); ++free_; }
+        cv_.notify_all();
+    }
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    int free_ = 4;
+    std::map<int, int> waiting_;   // priority -> hours waiting
+};
+HourGate g_gate;
+struct GateSlot {
+    explicit GateSlot(int priority) { g_gate.enter(priority); }
+    ~GateSlot() { g_gate.leave(); }
+    GateSlot(const GateSlot&) = delete;
+    GateSlot& operator=(const GateSlot&) = delete;
+};
 
 enum class HourResult { Written, NotOut, Failed };
 
 // Whether a product can exist at forecast hour `fh`. Accumulated, max/min and
-// average fields have no F00. "acc1", "max", "min" and "ave" fields cover the
-// model's accStep (6 h for GFS and GEFS), which the files carry only on
-// multiples of that step: at GFS F009 the APCP bucket is "6-9 hour acc" and
-// TMAX is "6-9 hour max fcst", 3-hour values under 6-hour product names.
-// (Asking for an acc1 field there would also fail the hour on every pass.)
-bool availableAt(const ModelDef& m, const ProductSpec& p, int fh) {
+// average fields have no F00, and those over a fixed period (a field's own, or
+// the model's accStep: 6 h for GFS and GEFS) exist only on multiples of it: at
+// GFS F009 the APCP bucket is "6-9 hour acc" and TMAX is "6-9 hour max fcst",
+// 3-hour values under 6-hour product names. A field with a validHour covers
+// the period ending at that UTC hour instead (the NBM's daily high and low).
+bool availableAt(const ModelDef& m, const ProductSpec& p, const std::tm& cycle, int fh) {
     if (fh == 0) return hasF00(p);
-    for (const auto& f : p.fields)
-        if (f.when && std::strcmp(f.when, "accrun") != 0 && !periodFieldAt(fh, m.accStep)) return false;
+    for (const auto& f : p.fields) {
+        if (!f.when || (std::strcmp(f.when, "accrun") == 0 && f.period == 0)) continue;
+        const int period = periodOf(m, f);
+        if (f.validHour >= 0) {
+            if (fh < period || (cycle.tm_hour + fh) % 24 != f.validHour) return false;
+        } else if (!periodFieldAt(fh, period)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1652,15 +1810,16 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
     const std::string run = stamp(cycle);
     char fileName[16];
     std::snprintf(fileName, sizeof fileName, "f%0*d.RDA", m.fileDigits, fh);
+    const std::string runKey = std::string(m.station) + "/" + run;
     const std::set<std::string> have = indexedProducts(db, m.station, run, fileName);
     std::vector<const ProductSpec*> wanted;
     for (const auto& p : *m.products)
-        if (!have.count(p.id) && availableAt(m, p, fh) && (o.products.empty() || o.products.count(p.id)))
+        if (!have.count(p.id) && availableAt(m, p, cycle, fh) && !g_absent.has(runKey, fh, p.id) && (o.products.empty() || o.products.count(p.id)))
             wanted.push_back(&p);
     if (wanted.empty()) return HourResult::Written;
 
     const auto t0 = std::chrono::steady_clock::now();
-    // The inventory: AWS S3 bucket first, NOMADS when the bucket lacks the hour.
+    // The inventory: the S3 bucket or the mirrors first, NOMADS when they lack the hour.
     auto openSource = [&](const std::string& name, Source& outSrc, std::string& outIdx) -> bool {
         auto tryS3 = [&](const std::string& key) -> bool {
             outSrc = {true, key, m.bucket};
@@ -1672,6 +1831,12 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
             Source idx{false, outSrc.key + ".idx", ""};
             return fetch(idx, -1, -1, outIdx);
         };
+        for (const char* mirror : m.mirrors) {
+            outSrc = {false, mirror + name, ""};
+            Source idx{false, outSrc.key + ".idx", ""};
+            if (m.ecmwfIndex) idx.key.replace(idx.key.size() - std::strlen(".grib2.idx"), std::string::npos, ".index");
+            if (fetch(idx, -1, -1, outIdx)) return true;
+        }
         auto variants = [&](const std::string& n) {
             std::vector<std::string> v;
             auto add = [&](const std::string& s) { if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s); };
@@ -1681,7 +1846,7 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
             // Current prototype (registry): rrfs_a/rrfs.YYYYMMDD/HH/rrfs.tHHz.prslev.3km.fFFF.conus.grib2
             // Older prototype (Herbie):     rrfs_a/rrfs_a.YYYYMMDD/HH/control/rrfs.tHHz.prslev.fFFF.conus.grib2
             // NOMADS/operational-style:     rrfs.YYYYMMDD/HH/rrfs.tHHz.prslev.3km.fFFF.conus.grib2
-            if (n.rfind("rrfs.", 0) == 0) {
+            if (m.station == std::string("RRFS") && n.rfind("rrfs.", 0) == 0) {
                 add("rrfs_a/" + n); // rrfs_a/rrfs.YYYYMMDD/...
                 // older: rrfs_a/rrfs_a.YYYYMMDD/.../control/...
                 // turn "rrfs.YYYYMMDD/HH/rrfs.tHHz...." into rrfs_a/rrfs_a.YYYYMMDD/HH/control/...
@@ -1707,6 +1872,8 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
             }
             if (n.rfind("rrfs_a/", 0) == 0) add(n.substr(7));
 
+            if (m.station != std::string("RRFS")) return v;
+
             // Domain / resolution variants (conus <-> na, .3km naming)
             std::vector<std::string> v2 = v;
             for (const auto& x : v) {
@@ -1724,17 +1891,27 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
         };
 
         const auto names = variants(name);
-        if (!o.nomadsOnly && g_s3) {
+        if (!o.nomadsOnly && g_s3 && m.bucket) {
             for (const auto& n : names) if (tryS3(n)) return true;
         }
-        for (const auto& n : names) if (tryNomads(n)) return true;
+        if (m.nomadsBase)
+            for (const auto& n : names) if (tryNomads(n)) return true;
         return false;
     };
 
+    // Which fields. An earlier hour's running total is not needed at the hour
+    // it would be zero (Combine::Delta).
+    std::map<std::string, Field> needed;
+    for (const auto* p : wanted)
+        for (const auto& f : p->fields)
+            if (f.back == 0 || f.back != fh) needed.emplace(fieldKey(f), f);
+
     Source src;
     std::string idxText;
-    const std::string name = m.fileName(cycle, fh);
-    const bool found = openSource(name, src, idxText);
+    // One file per field: the hour is out when the table's first field is.
+    const std::string name = m.fieldUrl ? m.fieldUrl(cycle, fh, m.products->front().fields.front().var)
+                                        : m.fileName(cycle, fh);
+    const bool found = m.fieldUrl ? httpExists(name) : openSource(name, src, idxText);
     if (!found) {
         // Log once per run's first missing hour to aid diagnosis (path/bucket mismatch).
         static std::mutex missMu;
@@ -1746,35 +1923,36 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
         return HourResult::NotOut;
     }
 
+    const GateSlot slot(m.priority);
+
     // Which messages, and their byte ranges.
-    std::map<std::string, Field> needed;
-    for (const auto* p : wanted)
-        for (const auto& f : p->fields) needed.emplace(fieldKey(f), f);
-    const std::string acc1 = std::to_string(std::max(fh - m.accStep, 0)) + "-" + std::to_string(fh) + " hour acc";
-    const std::string accRun = "0-" + std::to_string(fh) + " hour acc";
-    // The GFS names whole days: "0-5 day acc" is 0-120 h.
-    const std::string accRunDays = fh % 24 == 0 ? "0-" + std::to_string(fh / 24) + " day acc" : std::string();
     auto whenMatches = [&](const Field& f, const std::string& when) {
         if (!f.when)
             return when.find("acc") == std::string::npos && when.find("max") == std::string::npos &&
                    when.find("min") == std::string::npos && when.find("ave") == std::string::npos;
-        if (std::strcmp(f.when, "acc1") == 0) return when.rfind(acc1, 0) == 0;
+        const int at = fh - f.back, period = periodOf(m, f);
+        const std::string end = "-" + std::to_string(at) + " hour acc";
+        if (std::strcmp(f.when, "acc1") == 0)
+            return when.rfind(std::to_string(std::max(at - period, 0)) + end, 0) == 0;
         if (std::strcmp(f.when, "accrun") == 0)
-            return when.rfind(accRun, 0) == 0 || (!accRunDays.empty() && when.rfind(accRunDays, 0) == 0);
-        // max / min / ave: exactly the model's period ending at fh (IdxPeriod.h).
-        return matchesPeriod(when, fh, m.accStep, f.when);
+            // The GFS names whole days: "0-5 day acc" is 0-120 h.
+            return when.rfind("0" + end, 0) == 0 ||
+                   (at % 24 == 0 && when.rfind("0-" + std::to_string(at / 24) + " day acc", 0) == 0);
+        // max / min / ave: exactly the period ending at fh (IdxPeriod.h).
+        return matchesPeriod(when, at, period, f.when);
     };
 
     struct Job { std::string key; IdxLine line; Source src; };
     std::vector<Job> jobs;
     auto collectJobs = [&](const std::vector<IdxLine>& inventory, const Source& jobSrc, std::set<std::string>& remaining,
-                           int wantSrc) {
+                           int wantSrc, int back = 0) {
         std::vector<std::string> resolved;
         for (const auto& key : remaining) {
             const Field& f = needed.at(key);
-            if (f.src != wantSrc) continue;
+            if (f.src != wantSrc || f.back != back) continue;
             for (const IdxLine& l : inventory) {
-                if (l.var == f.var && l.level == f.level && whenMatches(f, l.when)) {
+                if (l.var == f.var && l.level == f.level && whenMatches(f, l.when) &&
+                    matchesQualifier(l.qual, f.qual)) {
                     jobs.push_back({key, l, jobSrc});
                     resolved.push_back(key);
                     break;
@@ -1787,23 +1965,58 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
     std::set<std::string> remaining;
     for (const auto& kv : needed) remaining.insert(kv.first);
 
-    collectJobs(parseIdx(idxText), src, remaining, 0);
+    auto parse = [&](const std::string& text) { return m.ecmwfIndex ? parseEcmwfIndex(text) : parseIdx(text); };
+    // Whether every inventory was read from the publisher's own store: what it
+    // does not list then does not exist. (NOMADS serves files still arriving.)
+    bool inventoryComplete = !m.fieldUrl;
+    auto trusted = [&](const Source& from) { return from.s3 || !m.mirrors.empty(); };
+    if (m.fieldUrl) {
+        for (const auto& kv : needed) jobs.push_back({kv.first, IdxLine{-1}, {false, m.fieldUrl(cycle, fh, kv.second.var), ""}});
+        remaining.clear();
+    } else {
+        collectJobs(parse(idxText), src, remaining, 0);
+        inventoryComplete = trusted(src);
+    }
 
     // Further GRIBs for unresolved fields: the secondary file (e.g. HRRR
     // wrfprsf pressure levels), then the ensemble spread files.
     auto anyLeft = [&](int s) {
-        for (const auto& k : remaining) if (needed.at(k).src == s) return true;
+        for (const auto& k : remaining) if (needed.at(k).src == s && needed.at(k).back == 0) return true;
         return false;
     };
     auto tryFile = [&](std::string (*fn)(const std::tm&, int), int s) {
         if (!fn || !anyLeft(s)) return;
         Source more;
         std::string moreIdx;
-        if (openSource(fn(cycle, fh), more, moreIdx)) collectJobs(parseIdx(moreIdx), more, remaining, s);
+        if (openSource(fn(cycle, fh), more, moreIdx)) {
+            collectJobs(parse(moreIdx), more, remaining, s);
+            inventoryComplete = inventoryComplete && trusted(more);
+        } else {
+            inventoryComplete = false;
+        }
     };
     tryFile(m.fileName2, 0);
     tryFile(m.spreadFile, 1);
     tryFile(m.spreadFile2, 1);
+    // Earlier hours' running totals.
+    std::set<int> backs;
+    for (const auto& k : remaining) if (needed.at(k).back > 0) backs.insert(needed.at(k).back);
+    for (int back : backs) {
+        Source more;
+        std::string moreIdx;
+        if (openSource(m.fileName(cycle, fh - back), more, moreIdx)) collectJobs(parse(moreIdx), more, remaining, 0, back);
+        else inventoryComplete = false;
+    }
+
+    // Products the files do not hold at this hour.
+    if (inventoryComplete && !remaining.empty()) {
+        wanted.erase(std::remove_if(wanted.begin(), wanted.end(), [&](const ProductSpec* p) {
+            for (const auto& f : p->fields)
+                if (remaining.count(fieldKey(f))) { g_absent.add(runKey, fh, p->id); return true; }
+            return false;
+        }), wanted.end());
+        if (wanted.empty()) return HourResult::Written;
+    }
 
     // Fill end offsets per source.
     std::map<std::string, long long> sizes;
@@ -1822,16 +2035,25 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
     std::mutex fieldsMutex;
     std::atomic<size_t> nextJob{0};
     std::atomic<bool> failed{false};
+    std::set<std::string> notFound;   // one-file-per-field models: files that are not there
     std::vector<std::thread> workers;
-    for (int t = 0; t < o.downloadThreads; ++t) {
+    const int downloads = m.maxThreads > 0 ? std::min(m.maxThreads, o.downloadThreads) : o.downloadThreads;
+    for (int t = 0; t < downloads; ++t) {
         workers.emplace_back([&]() {
             for (size_t k; (k = nextJob++) < jobs.size();) {
                 std::string bytes;
-                if (!fetch(jobs[k].src, jobs[k].line.start, jobs[k].line.end, bytes)) {
+                bool missing = false;
+                if (!fetch(jobs[k].src, jobs[k].line.start, jobs[k].line.end, bytes, &missing)) {
+                    if (missing && m.fieldUrl) {
+                        std::lock_guard<std::mutex> lock(fieldsMutex);
+                        notFound.insert(jobs[k].key);
+                        continue;
+                    }
                     // A missing secondary field is non-fatal if other products can still be built.
                     failed = true;
                     continue;
                 }
+                if (jobs[k].line.field > 0) bytes = sci::models::gribField(bytes, jobs[k].line.field);
                 std::lock_guard<std::mutex> lock(fieldsMutex);
                 raw.emplace(jobs[k].key, std::move(bytes));
             }
@@ -1839,6 +2061,20 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
     }
     for (auto& w : workers) w.join();
     workers.clear();
+    if (!notFound.empty()) {
+        // Files of a recent run may still arrive; those of an older one will not.
+        std::tm start = cycle;
+        const bool settled = std::difftime(std::time(nullptr), timegm(&start)) > 12 * 3600;
+        wanted.erase(std::remove_if(wanted.begin(), wanted.end(), [&](const ProductSpec* p) {
+            for (const auto& f : p->fields)
+                if (notFound.count(fieldKey(f))) {
+                    if (settled) g_absent.add(runKey, fh, p->id);
+                    return true;
+                }
+            return false;
+        }), wanted.end());
+        if (wanted.empty()) return HourResult::Written;
+    }
     // Non-fatal: keep any fields we did fetch; products missing inputs are skipped below.
     if (failed && raw.empty()) {
         logError(std::string(m.station) + " " + name + ": download failed");
@@ -1899,12 +2135,15 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
         // A product's inputs share one source grid; products from different
         // files (GEFS 0.25 and 0.5 degree) are each mapped to the output grid.
         std::vector<const Message*> inputs;
+        size_t wantedInputs = 0;
         for (const auto& f : p->fields) {
+            if (f.back != 0 && f.back == fh) continue;   // a running total at hour 0: zero
+            ++wantedInputs;
             auto it = fields.find(fieldKey(f));
             if (it == fields.end() || (!inputs.empty() && !(it->second.grid == inputs.front()->grid))) break;
             inputs.push_back(&it->second);
         }
-        if (inputs.empty() || inputs.size() != p->fields.size()) return false;
+        if (inputs.empty() || inputs.size() != wantedInputs) return false;
         const auto mapping = mappingFor(inputs.front()->grid, want);
         const double stepDeg = mapping->out.step;
 
@@ -1939,14 +2178,18 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
             if (id.find("qpf") != std::string::npos || id == "rainrate") return true; // precip accum/rate
             if (id.find("acc") != std::string::npos) return true; // snow/sleet/frzr acc
             // Storm totals: 8 bits would step snow in 0.6" and ice in 0.02".
-            if (id == "snowtot" || id == "frzrtot" || id == "snow06" || id == "frzr06") return true;
+            if (id == "snowtot" || id == "frzrtot" || id == "frzr06" || id == "sleet06") return true;
+            if (id.rfind("snow06", 0) == 0 || id.rfind("ice0", 0) == 0) return true;
+            // The forecast the app states in whole degrees: 8 bits step 0.9 F.
+            const bool blend = std::strncmp(m.station, "NBM", 3) == 0;
+            if (id == "tmax" || id == "tmin" || (blend && (id == "t2m" || id == "snow01"))) return true;
             return false;
         };
         const bool use16 = needs16(*p);
 
         frame.data.assign(mapping->fi.size(), 1);
         uint32_t validCount = 0;
-        double in[8];
+        double in[8] = {};
         // Wind direction needs earth-relative U/V; speed and shear only use
         // the magnitude, which the rotation does not change.
         const bool rotateWind = p->combine == Combine::Wdir && inputs.size() >= 2 &&
@@ -1968,7 +2211,8 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
                 if (mapping->fi[k] < 0) continue;
                 bool missing = false;
                 for (size_t n = 0; n < inputs.size() && n < 8; ++n) {
-                    in[n] = bilinear(*inputs[n], mapping->fi[k], mapping->fj[k]);
+                    in[n] = p->nearest ? nearestValue(*inputs[n], mapping->fi[k], mapping->fj[k])
+                                       : bilinear(*inputs[n], mapping->fi[k], mapping->fj[k]);
                     if (std::isnan(in[n])) missing = true;
                 }
                 if (missing) continue;
@@ -1993,7 +2237,8 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
                 if (mapping->fi[k] < 0) continue;
                 bool missing = false;
                 for (size_t n = 0; n < inputs.size() && n < 8; ++n) {
-                    in[n] = bilinear(*inputs[n], mapping->fi[k], mapping->fj[k]);
+                    in[n] = p->nearest ? nearestValue(*inputs[n], mapping->fi[k], mapping->fj[k])
+                                       : bilinear(*inputs[n], mapping->fi[k], mapping->fj[k]);
                     if (std::isnan(in[n])) missing = true;
                 }
                 if (missing) continue;
@@ -2042,7 +2287,7 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     char tail[128];
     std::snprintf(tail, sizeof tail, " %s F%02d: %zu/%zu products in %.1fs (%s)", run.c_str(), fh, written,
-                  wanted.size(), secs, src.s3 ? "aws" : "nomads");
+                  wanted.size(), secs, src.s3 ? "aws" : m.nomadsBase ? "nomads" : "web");
     logInfo(std::string(m.station) + tail);
     return written > 0 ? HourResult::Written : HourResult::Failed;
 }
@@ -2051,15 +2296,15 @@ HourResult processHour(const ModelDef& m, const Options& o, sqlite3* db, const s
 // stops there for this pass. True when the run has any frame.
 bool processRun(const ModelDef& m, const Options& o, sqlite3* db, const std::tm& cycle) {
     bool any = false;
-    const int last = m.lastHour(o, cycle);
+    const int last = lastHourOf(m, o, cycle);
     int consecutiveMiss = 0;
-    for (int fh = 0; fh <= last; fh += m.hourStep(o, fh)) {
+    for (int fh = m.firstHour; fh <= last; fh += m.hourStep(o, fh)) {
         const HourResult r = processHour(m, o, db, cycle, fh);
         if (r == HourResult::Written) { any = true; consecutiveMiss = 0; continue; }
         if (r == HourResult::NotOut) {
             // Not every forecast hour exists for every model (e.g. RRFS prslev is
             // 3-hourly on ops). Skip missing hours, but stop once we've passed the
-            // available range (several misses in a row after seeing data, or f000 missing).
+            // available range (several misses in a row after seeing data, or the first hour missing).
             ++consecutiveMiss;
             if (!any) break; // run not out yet
             if (consecutiveMiss >= 3) break;
@@ -2075,13 +2320,14 @@ std::tm cycleFloor(const ModelDef& m, std::time_t t) {
     std::tm tm{};
     gmtime_r(&t, &tm);
     tm.tm_min = tm.tm_sec = 0;
-    tm.tm_hour -= tm.tm_hour % m.cycleEvery;
-    return tm;
+    // Runs start at cycleOffset and every cycleEvery hours after it.
+    const int since = (tm.tm_hour - m.cycleOffset % m.cycleEvery + m.cycleEvery) % m.cycleEvery;
+    return addHours(tm, -since);
 }
 
 // One pass. HRRR: the newest `keepRuns` runs, newest first, finishing any
 // hours they lack; then the newest 00/06/12/18z run out to 48 h, and the one
-// before it while the newest is still coming in. GFS, RRFS, GEFS: the newest
+// before it while the newest is still coming in. The others: the newest
 // run and, until it is complete, the one before it.
 void runPass(const ModelDef& m, const Options& o, sqlite3* db) {
     const std::tm now = cycleFloor(m, std::time(nullptr));
@@ -2096,7 +2342,7 @@ void runPass(const ModelDef& m, const Options& o, sqlite3* db) {
                 if (!isExtendedCycle(cycle)) continue;
                 if (!processRun(m, o, db, cycle)) continue;
                 ++extended;
-                if (runComplete(m, o, db, stamp(cycle), m.lastHour(o, cycle))) break;
+                if (runComplete(m, o, db, stamp(cycle), lastHourOf(m, o, cycle))) break;
             }
         }
     } else {
@@ -2106,7 +2352,7 @@ void runPass(const ModelDef& m, const Options& o, sqlite3* db) {
             const std::tm cycle = addHours(now, -back * m.cycleEvery);
             if (!processRun(m, o, db, cycle)) continue;
             ++found;
-            if (runComplete(m, o, db, stamp(cycle), m.lastHour(o, cycle))) break;
+            if (runComplete(m, o, db, stamp(cycle), lastHourOf(m, o, cycle))) break;
         }
     }
     pruneRuns(m, o, db);
@@ -2154,11 +2400,14 @@ bool productIdsUnique(const ModelDef& m) {
 int run(int argc, char** argv) {
     Options options;
     bool tablesOk = true;
-    for (const ModelDef* m : {&hrrrModel(), &gfsModel(), &rrfsModel(), &gefsMeanModel()})
+    for (const ModelDef* m : allModels())
         tablesOk = productIdsUnique(*m) && tablesOk;
     if (!tablesOk) return 1;
     if (!parseOptions(argc, argv, options)) {
-        return argc > 1 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0) ? 0 : 1;
+        for (int i = 1; i < argc; ++i)
+            for (const char* quiet : {"--help", "-h", "--list-models"})
+                if (std::strcmp(argv[i], quiet) == 0) return 0;
+        return 1;
     }
     std::string ownerError;
     if (!sci::core::claim_data_root(options.dataDir, "models", &ownerError)) {
@@ -2188,10 +2437,9 @@ int run(int argc, char** argv) {
     // Each model in its own thread: a GFS run (~2 GB of fields) must not
     // hold up the hourly HRRR.
     std::vector<std::thread> loops;
-    if (options.models.count("hrrr")) loops.emplace_back(modelLoop, std::cref(hrrrModel()), std::cref(options));
-    if (options.models.count("gfs")) loops.emplace_back(modelLoop, std::cref(gfsModel()), std::cref(options));
-    if (options.models.count("rrfs")) loops.emplace_back(modelLoop, std::cref(rrfsModel()), std::cref(options));
-    if (options.models.count("gefs")) loops.emplace_back(modelLoop, std::cref(gefsMeanModel()), std::cref(options));
+    g_gate.setSlots(options.parallelHours);
+    for (const ModelDef* m : allModels())
+        if (options.models.count(m->id)) loops.emplace_back(modelLoop, std::cref(*m), std::cref(options));
     for (auto& t : loops) t.join();
     curl_global_cleanup();
     return 0;

@@ -31,6 +31,12 @@ sci_add_test(models_idx_period models/test_idx_period.cpp)
 target_include_directories(models_idx_period PRIVATE ${PROJECT_SOURCE_DIR}/models/include)
 sci_add_test(models_latlon_wrap models/test_latlon_wrap.cpp)
 target_include_directories(models_latlon_wrap PRIVATE ${PROJECT_SOURCE_DIR}/models/include)
+sci_add_test(models_grib_fields models/test_grib_fields.cpp)
+target_include_directories(models_grib_fields PRIVATE ${PROJECT_SOURCE_DIR}/models/include)
+sci_add_test(models_inventory models/test_inventory.cpp)
+target_include_directories(models_inventory PRIVATE ${PROJECT_SOURCE_DIR}/models/include)
+sci_add_test(models_projection models/test_projection.cpp)
+target_include_directories(models_projection PRIVATE ${PROJECT_SOURCE_DIR}/models/include)
 
 # --------------------------------------------------------------- mrms ----
 # Header-only block sampling; needs no ecCodes.

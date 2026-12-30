@@ -5,7 +5,7 @@ and NWP model data into the `.RDA` frames the StratoForm client reads. The C++
 daemons share one CMake build, a core library and one AWS library: Level II
 and Level III read the public NEXRAD buckets, MRMS reads the public MRMS and
 HRRR buckets (with NCEP/NOMADS as fallback), and each writes its own data
-root. `stratoform-models` writes NWP model runs (HRRR, GFS, RRFS, GEFS) the
+root. `stratoform-models` writes NWP model runs (HRRR, GFS, RRFS, GEFS, the National Blend and 13 more) the
 same way: see [docs/models](./docs/models/README.md). `stratoform-feeds` (Python)
 keeps the client's extra vector map layers on disk: see
 [docs/feeds](./docs/feeds/README.md).
@@ -44,7 +44,7 @@ stratoform-ingest/
 │                                                    on its own via level3/decode.cmake (the app's
 │                                                    archive playback uses it)
 ├── mrms/                 libsci_mrms   (sci::mrms)  MRMS GRIB2 -> RDA (needs ecCodes)
-├── models/               libsci_models (sci::models) HRRR/GFS/RRFS/GEFS GRIB2 -> RDA (needs ecCodes)
+├── models/               libsci_models (sci::models) NWP model GRIB2 -> RDA (needs ecCodes)
 ├── feeds/                stratoform_feeds (Python) extra vector layers
 ├── apps/
 │   ├── stratoform-l2/    Level II daemon

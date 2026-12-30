@@ -1,4 +1,4 @@
-# libsci_models - NWP model grids (HRRR, GFS, RRFS, GEFS) -> .RDA grid frames. Built only when
+# libsci_models - NWP model grids (HRRR, GFS, RRFS, GEFS and the model suite) -> .RDA grid frames. Built only when
 # ecCodes is found, like the MRMS processor.
 find_path(MODELS_ECCODES_INCLUDE_DIR eccodes.h)
 find_library(MODELS_ECCODES_LIBRARY NAMES eccodes)
@@ -10,7 +10,7 @@ endif()
 
 find_package(CURL REQUIRED)
 
-add_library(sci_models STATIC src/ModelsProcessor.cpp)
+add_library(sci_models STATIC src/ModelsProcessor.cpp src/ModelSuite.cpp)
 add_library(sci::models ALIAS sci_models)
 
 target_include_directories(sci_models

@@ -5,7 +5,7 @@
 | `stratoform-l2` | Level II daemon: reads `unidata-nexrad-level2-chunks` as the radar sends it (archive bucket `unidata-nexrad-level2` as backstop), writes tilt and volumetric `.RDA` |
 | `stratoform-l3` | Level III daemon: polls `unidata-nexrad-level3` (S3 listing or SQS), writes `.RDA` |
 | `stratoform-mrms` | MRMS daemon: reads MRMS GRIB2 from `noaa-mrms-pds` (+ HRRR/METAR for precip type), writes the `MRMS` pseudo-station |
-| `stratoform-models` | Model daemon: reads HRRR, GFS, RRFS and GEFS fields by byte range from the NOAA Open Data buckets (NOMADS fallback), writes the `HRRR`, `GFS`, `RRFS` and `GEFS` pseudo-stations, one `.RDA` per product, run and forecast hour |
+| `stratoform-models` | Model daemon: reads HRRR, GFS, RRFS, GEFS and National Blend fields (13 more models on request: `--list-models`) by byte range from public buckets, writes one pseudo-station per model (`HRRR`, `NBM`, ...), one `.RDA` per product, run and forecast hour |
 | `stratoform-feeds` | Extra vector map layers (Python), see [feeds/README.md](./feeds/README.md) |
 | `l2-convert` | Convert one Level II volume to `.RDA` (same writer as `stratoform-l2`) |
 | `l2-bench` | Time each stage of the Level II pipeline on one volume (nothing written) |
@@ -68,7 +68,7 @@ so a per-folder count would leave each tilt a fraction of the 90.
 | `stratoform-l2` | `max_frames_per_station` scans (default 30, at most 90), each with its low rescans | `max_frame_age_hours` | empty product and station folders |
 | `stratoform-l3` | `max_frames_per_station` per tilt (default 90, at most 90) | `max_frame_age_hours` | frame folders the index no longer lists, e.g. stations no longer monitored |
 | `stratoform-mrms` | `--max-frames` (default 90), fewer for slow products | `--max-age-hours` | frame folders the index no longer lists |
-| `stratoform-models` | HRRR: `--keep-runs` (default 3 runs) plus the newest 00/06/12/18z 48 h run; GFS, RRFS, GEFS: the newest run(s), plus the one before until the newest is complete | - | run folders outside the kept runs, temp files over an hour old |
+| `stratoform-models` | HRRR: `--keep-runs` (default 3 runs) plus the newest 00/06/12/18z 48 h run; the other models: the newest run(s), plus the one before until the newest is complete | - | run folders outside the kept runs, temp files over an hour old |
 | `stratoform-feeds` | one file per layer; GLM one file per UTC hour | boundary cache 31 days, GLM 24 h | files of layers that no longer exist (hourly sweep) |
 
 The age limit defaults to `SC_MAX_FRAME_AGE_HOURS` (24 when unset; 0 keeps
