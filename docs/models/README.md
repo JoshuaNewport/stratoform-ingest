@@ -1,9 +1,37 @@
 # stratoform-models
 
 Writes NWP model runs as `.RDA` grid frames, the same files, index and layout
-rules as the radar and MRMS daemons: the HRRR, the GFS, the RRFS and the GEFS
-ensemble mean and spread, each in its own thread so a long GFS or GEFS run
-never holds up the hourly HRRR.
+rules as the radar and MRMS daemons. Eighteen models are built in; each runs in
+its own thread so a long GFS or GEFS run never holds up the hourly HRRR.
+
+By default the daemon runs the **core** set: HRRR, GFS, RRFS, GEFS and the
+National Blend (NBM, CONUS), which the app's Forecast page is built on. The rest
+are asked for by name with `--models` or `SC_MODELS_LIST`; `--list-models`
+prints them all.
+
+| Name | Station | Model | Hours | Source |
+| --- | --- | --- | --- | --- |
+| `hrrr` * | `HRRR` | High-Resolution Rapid Refresh, CONUS 3 km | 18 h hourly, 48 h at 00/06/12/18z | AWS, NOMADS |
+| `gfs` * | `GFS` | Global Forecast System, 0.25° | 384 h | AWS, NOMADS |
+| `rrfs` * | `RRFS` | Rapid Refresh Forecast System, CONUS 3 km | 18 h hourly, 60 h at 00/06/12/18z | AWS, NOMADS |
+| `gefs` * | `GEFS` | GEFS mean and spread, global | 240 h | AWS, NOMADS |
+| `nbm` * | `NBM` | National Blend of Models, CONUS 2.5 km | 264 h | AWS, NOMADS |
+| `nbmak`, `nbmhi`, `nbmpr` | `NBMAK`, `NBMHI`, `NBMPR` | National Blend for Alaska 3 km, Hawaii 2.5 km, Puerto Rico 1.25 km | 264 h | AWS, NOMADS |
+| `rap` | `RAP` | Rapid Refresh, 13 km, the 03/09/15/21z runs | 51 h | AWS, NOMADS |
+| `hrrrak`, `rrfsak` | `HRRRAK`, `RRFSAK` | HRRR and RRFS for Alaska, 3 km | 48 h, 60 h | AWS, NOMADS |
+| `refs` | `REFS` | RRFS ensemble mean, CONUS 3 km | 60 h | AWS, NOMADS |
+| `ifs` | `IFS` | ECMWF IFS, global 0.25° | 360 h (06/18z 144 h) | ECMWF open data |
+| `aifs` | `AIFS` | ECMWF AIFS (machine learning), global 0.25° | 360 h | ECMWF open data |
+| `aigfs` | `AIGFS` | NOAA AIGFS (machine learning), global 0.25° | 384 h | AWS |
+| `gdps`, `rdps`, `hrdps` | `GDPS`, `RDPS`, `HRDPS` | Environment Canada: global 15 km, North America 10 km, Canada and the northern US 2.5 km | 240 h, 84 h, 48 h | MSC Datamart |
+
+\* core. All sources are public and need no key. ECMWF's open data is licensed
+CC BY 4.0: anything that shows it must credit ECMWF (the app does, in the
+model's description). Environment Canada's data carries its own open licence,
+which also asks for credit.
+
+NAM is not offered: it has been retired. Models published only on NOMADS are
+left out, because NOMADS limits how fast one address may read.
 
 For every forecast hour of the newest runs it reads the `.idx` inventory,
 downloads only the GRIB2 messages it needs by byte range (AWS
@@ -33,7 +61,9 @@ build/release/bin/stratoform-models --once --models rrfs --data-dir /tmp/models
 ```
 --data-dir DIR        Output directory (default $SC_DATA_ROOT/models)
 --once                One pass, then exit
---models LIST         hrrr,gfs,rrfs,gefs (default all; or SC_MODELS_LIST)
+--models LIST         Names from the table above, "core" (default) or "all"
+                      (or SC_MODELS_LIST); an unknown name is an error
+--list-models         Print every model and exit
 --interval N          Seconds between passes (default 180)
 --max-fh N            Last forecast hour (default 48: hourly runs stop at 18,
                       the 00/06/12/18z runs go to 48; 18 or less skips the 48 h runs)
@@ -42,6 +72,8 @@ build/release/bin/stratoform-models --once --models rrfs --data-dir /tmp/models
 --gfs-max-fh N        Last GFS forecast hour (default 384)
 --gfs-step N          Hours between GFS frames, 3 or 6 (default 3)
 --threads N           Parallel byte-range downloads (default 8)
+--parallel N          Forecast hours worked on at once, over all models (default 4)
+--limit-fh N          No model goes past this forecast hour (testing)
 --nomads-only         Skip the AWS buckets (or SC_MODELS_NOMADS_ONLY=1)
 --products LIST       Only these product ids, e.g. snow06,frzr06 (testing)
 ```
@@ -72,13 +104,16 @@ models/
 ├── HRRR/<product>/<run>/fFF.RDA       run = YYYYMMDD_HH0000 (UTC)
 ├── GFS/<product>/<run>/fFFF.RDA
 ├── RRFS/<product>/<run>/fFFF.RDA
-└── GEFS/<product>/<run>/fFFF.RDA
+├── GEFS/<product>/<run>/fFFF.RDA
+└── NBM, RAP, IFS, ...                 one per model, station names as above
 ```
 
-Index rows: `station` = `HRRR` / `GFS` / `RRFS` / `GEFS`, `product_name` = product id,
+Index rows: `station` = the station name (`HRRR`, `GFS`, `NBM`, ...), `product_name` = product id,
 `timestamp` = run time, `filename` = `fFF.RDA` (GFS, RRFS, GEFS `fFFF.RDA`). The frame's own `t` is the valid time. The data
 server answers `/api/index?station=HRRR&product=<id>` and serves
-`/radar/HRRR/<product>/<run>/fFF.RDA` like any radar frame.
+`/radar/HRRR/<product>/<run>/fFF.RDA` like any radar frame. The data server has to
+look for each of these stations under `models/`: it should accept any station
+that has a directory there, not a fixed list of names.
 
 ## HRRR products
 
@@ -214,6 +249,45 @@ mb, `wind` and `wdir` also at 400/300 mb.
 Spread (codes 5300-5305, in the mean's units): `t2m_spread`, `td2m_spread`,
 `gust_spread`, `mslp_spread`, `qpf06_spread`, `t850_spread`.
 
+## National Blend products
+
+The NBM is the National Weather Service's mix of dozens of models, corrected
+against observations. Runs at 00/06/12/18z are kept: hourly frames to 48 h,
+3-hourly to 192 h, 6-hourly to 264 h. Codes 6001 up. The Hawaii and Puerto Rico
+files have no winter fields.
+
+| Product | Field | Unit |
+| --- | --- | --- |
+| `t2m`, `td2m`, `rh2m`, `feelslike` | as HRRR | °F, % |
+| `tmax`, `tmin` | daytime high (12 h ending 00z), nighttime low (12 h ending 12z) | °F |
+| `tmax_spread`, `tmin_spread` | their standard deviation over the blend's members | °F |
+| `wind10`, `wdir10`, `gust`, `cloud`, `ceiling`, `vis`, `sbcape` | as HRRR | |
+| `qpf01`, `qpf06` | precipitation in the last 1 h / 6 h | in |
+| `pop01`, `pop06`, `pop12` | chance of 0.01 in or more in the last 1 / 6 / 12 h | % |
+| `tstm06` | chance of thunder in the last 6 h | % |
+| `snow01`, `snow06` | snowfall in the last 1 h / 6 h | in |
+| `snow06_p10`, `snow06_p90` | 10th and 90th percentile of the 6 h snowfall | in |
+| `ice01`, `ice06` | flat ice accretion in the last 1 h / 6 h | in |
+| `rainprob`, `snowprob`, `sleetprob`, `frzrprob` | chance of that type falling at the valid time. They are absolute (they add up to the chance of anything falling), not shares | % |
+| `ptype` | the likeliest type, where the four chances add up to 20% or more | category |
+
+## Other models
+
+The same ids and units as above wherever the model has the field; each model's
+exact list is in `models/src/ModelSuite.cpp`. Codes 6201-6699. Notes:
+
+- `rh2m` is worked out from temperature and dew point where the files lack it
+  (RRFS ensemble, AIGFS, ECMWF).
+- `snow06` is 10:1 from the snow's water content for ECMWF and Environment
+  Canada, and the model's own snowfall elsewhere.
+- `qpf06` and `snow06` for ECMWF are differences of the run totals 6 h apart.
+- Winds on Lambert, polar stereographic and rotated grids are turned from the
+  model's grid to true north before the direction is written.
+- The Environment Canada files are one field per file, without an inventory; a
+  field missing 12 h after the run is taken as not produced.
+
+## Disk and time
+
 HRRR: about 70 MB per forecast hour for all products: ~2.3 GB for three F00-F18
 runs and ~2 GB for a F00-F48 run, so 4-6 GB in all (more while a new 48 h run
 comes in beside the previous one). Each hour downloads about 50 MB of GRIB
@@ -226,3 +300,8 @@ for all products. Two runs are on disk while a new one comes in, so plan for
 about 15 GB. `--gfs-step 6` halves this (65 frames, about 3.7 GB per run);
 `--gfs-max-fh` shortens the run. A frame took about 40 s to download and write
 in testing.
+
+NBM CONUS: about 0.8 GB per run (106 frame hours). A full run took about 16
+minutes alone with the defaults. Alaska is about 0.4 GB, Hawaii 25 MB and
+Puerto Rico 10 MB. Running `--models all` multiplies both download and disk:
+start with the models you want and watch the disk before adding more.

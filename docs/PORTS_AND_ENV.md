@@ -121,7 +121,7 @@ None are needed in normal operation. Each is `SC_` plus its deprecated
 | Variable | Meaning |
 | --- | --- |
 | `SC_MODELS_NOMADS_ONLY` | Read the models from NOMADS only, skipping the `noaa-hrrr-bdp-pds`, `noaa-gfs-bdp-pds`, `noaa-rrfs-ops-pds` and `noaa-gefs-pds` S3 buckets (same as `--nomads-only`) |
-| `SC_MODELS_LIST` | Models stratoform-models processes, from `hrrr,gfs,rrfs,gefs` (default all; same as `--models`) |
+| `SC_MODELS_LIST` | Models stratoform-models processes: names from `stratoform-models --list-models`, `core` (default: `hrrr,gfs,rrfs,gefs,nbm`) or `all`; same as `--models` |
 
 ### Feeds (`stratoform-feeds`)
 

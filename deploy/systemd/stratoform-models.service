@@ -1,5 +1,5 @@
 [Unit]
-Description=StratoForm model run (HRRR, GFS, RRFS, GEFS) ingest daemon
+Description=StratoForm model run (HRRR, GFS, RRFS, GEFS, NBM) ingest daemon
 After=network-online.target
 Wants=network-online.target
 # A refused data root (.owner check) fails every start; give up after 5 tries.
@@ -14,6 +14,8 @@ Environment=SC_DATA_ROOT=/srv/stratoform/data
 EnvironmentFile=-/etc/stratoform/stratoform.env
 # The data root is created and claimed (.owner) by the daemon itself.
 WorkingDirectory=/srv/stratoform
+# Core models by default. SC_MODELS_LIST in stratoform.env picks others, for
+# example SC_MODELS_LIST=core,nbmak,ifs (see stratoform-models --list-models).
 ExecStart=/opt/stratoform/bin/stratoform-models
 Restart=on-failure
 RestartSec=10
