@@ -1,6 +1,7 @@
 #include "sci/l3/LevelIII_Parser.h"
 #include "sci/l3/RangeFold.h"
 #include "sci/l3/PacketHandlers.h"
+#include "MemoryStream.h"
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -365,11 +366,7 @@ bool Parser::LoadData(std::istream& is) {
     }
 
     // Stream over the existing buffer instead of copying data.substr(...)
-    std::stringstream message_ss;
-    message_ss.rdbuf()->pubsetbuf(
-        const_cast<char*>(data.data()) + (divider_pos - 18),
-        static_cast<std::streamsize>(data.size() - (divider_pos - 18)));
-    message_ss.seekg(0);
+    MemoryIStream message_ss(data.data() + (divider_pos - 18), data.size() - (divider_pos - 18));
     
     if (!ParseMessageHeader(message_ss)) return false;
     if (!ParseProductDescriptionBlock(message_ss)) return false;
@@ -445,11 +442,7 @@ bool Parser::LoadHeaders(const std::vector<uint8_t>& prefix) {
 bool Parser::LoadData(const std::vector<uint8_t>& bytes) {
     if (bytes.empty()) return false;
     // Parse directly from the caller's buffer (the buffer outlives this stream).
-    std::stringstream ss;
-    ss.rdbuf()->pubsetbuf(
-        const_cast<char*>(reinterpret_cast<const char*>(bytes.data())),
-        static_cast<std::streamsize>(bytes.size()));
-    ss.seekg(0);
+    MemoryIStream ss(bytes.data(), bytes.size());
     return LoadData(ss);
 }
 
@@ -874,11 +867,7 @@ RadarFrame Parser::ExtractRadarFrame() const {
     auto& registry = PacketHandlerRegistry::Instance();
     
     for (const auto& layer : symbology_.layers) {
-        std::stringstream ss;
-        ss.rdbuf()->pubsetbuf(
-            const_cast<char*>(reinterpret_cast<const char*>(layer.data.data())),
-            static_cast<std::streamsize>(layer.data.size()));
-        ss.seekg(0);
+        MemoryIStream ss(layer.data.data(), layer.data.size());
         
         while (ss.peek() != EOF) {
             uint16_t packet_code;
